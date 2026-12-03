@@ -179,6 +179,7 @@ function quotaItemDetail(item) {
 
 function quotaRemainingText(item) {
   if (item.remainingLabel) return item.remainingLabel;
+  if (['not-connected', 'error', 'waiting'].includes(item.status) || (Number(item.pct) === 4 && item.status !== 'ok')) return '--';
   const pct = Number(item.pct);
   if (Number.isFinite(pct)) return '剩余 ' + Math.max(0, 100 - Math.round(pct)) + '%';
   return '--';
@@ -196,15 +197,19 @@ function renderQuotaItems(feed) {
     detail: feed.detail,
     pct: feed.pct
   }];
-  return items.slice(0, 3).map((item) =>
+  return items.slice(0, 4).map((item) =>
     '<div class="quota-item"><div class="quota-line"><span class="quota-name">' + esc(item.label) + '</span><span class="quota-remaining">' + esc(quotaHeadlineText(item)) + '</span></div><span class="quota-detail">' + esc(quotaItemDetail(item)) + '</span><span class="bar"><i style="width:' + Math.max(4, Math.min(100, Number(item.pct) || 0)) + '%"></i></span></div>'
   ).join('');
 }
 
 function renderQuotaCard(feed) {
   const plan = feed.levelLabel ? '<span class="quota-plan">' + esc(feed.levelLabel) + '</span>' : '';
-  const statusLabels = { ok: '正常', partial: '部分可用', stale: '数据暂旧', expired: '数据已过期', waiting: '读取中', error: '读取失败' };
+  const statusLabels = { ok: '正常', partial: '部分可用', stale: '数据暂旧', expired: '数据已过期', waiting: '读取中', error: '读取失败', 'local-only': '仅本地统计' };
   const status = esc(statusLabels[feed.status] || feed.status || '读取中');
+  if (feed.status === 'local-only') {
+    const hint = [feed.valueLabel, feed.detail].filter(Boolean).join(' · ') || '请在官方客户端查看剩余额度';
+    return '<div class="quota quota-card-wide"><div class="quota-head"><strong>' + esc(feed.label) + '</strong><span class="quota-state">' + status + '</span></div><span class="quota-summary">' + esc(hint) + '</span></div>';
+  }
   return '<div class="quota quota-card-wide"><div class="quota-head"><strong>' + esc(feed.label) + '</strong><span class="quota-state">' + status + '</span></div><span class="quota-summary">' + esc(feed.detail || feed.valueLabel || '--') + plan + '</span><div class="quota-items">' + renderQuotaItems(feed) + '</div></div>';
 }
 
@@ -220,7 +225,7 @@ function renderQuotaFeeds(feeds) {
   const codex = list.find((feed) => feed && feed.key === 'codex') || defaultQuotaFeed('codex');
   const kimi = list.find((feed) => feed && feed.key === 'kimi') || defaultQuotaFeed('kimi');
   const gemini = list.find((feed) => feed && feed.key === 'gemini') || defaultQuotaFeed('gemini');
-  quotaList().innerHTML = [glm, cursor, grok, codex, kimi, gemini].map(renderQuotaCard).join('');
+  quotaList().innerHTML = [glm, gemini, cursor, grok, codex, kimi].map(renderQuotaCard).join('');
 }
 
 function renderSyncFacts(facts) {

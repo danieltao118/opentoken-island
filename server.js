@@ -26,6 +26,11 @@ const STATE_SCHEMA_VERSION = 3;
 const MAX_UPLOAD_BODY_BYTES = 4 * 1024 * 1024;
 const QUOTA_CACHE_TTL_MS = 5 * 60 * 1000;
 const QUOTA_ERROR_CACHE_TTL_MS = 30 * 1000;
+// auth/not-connected 是"要人来修"的失败（重新登录/补配置），30s 重试只会每分钟空转打失败
+// 接口——Gemini 401 曾这样连续空转近两个月（2026-10~11）。ok 仍 5min，网络 read 错误仍 30s。
+const QUOTA_AUTH_BACKOFF_TTL_MS = 30 * 60 * 1000;
+// 单次 provider 刷新硬死线：兜住任何未知永挂（黑洞性半开连接等），保证去重位必然释放。
+const QUOTA_FETCH_DEADLINE_MS = 60 * 1000;
 const ZAI_STALE_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const PREVIEW_CACHE_TTL_MS = 45 * 1000;
 // 全量 preview 默认停用：0.3.x CLI 的 --since 只过滤输出、不裁剪扫描。
@@ -186,7 +191,15 @@ function migrateLoadedState(input) {
       detail: "应用重启，上一次上报结果未知",
     };
   }
+  // Gemini 快照接线（agy-cli 单指纹）：加载旧 state 时补齐空壳，避免下游读 undefined。
+  if (!next.geminiSnapshots || typeof next.geminiSnapshots !== "object") next.geminiSnapshots = {};
+  if (typeof next.geminiActiveFingerprint !== "string") next.geminiActiveFingerprint = "";
   return next;
+}
+
+// 测试契约入口：与 migrateLoadedState 同一归一路径（schema 迁移 + gemini 快照兜底）。
+function normalizeLoadedState(input) {
+  return migrateLoadedState(input);
 }
 
 function findOpenTokenBinary() {
@@ -879,6 +892,13 @@ function requestTextOnceViaProxy(proxyUrl, method, target, body = "", headers = 
         if (body && !requestHeaders["content-length"]) {
           requestHeaders["content-length"] = Buffer.byteLength(body);
         }
+        // 隧道 TLS 握手没有外部超时覆盖：代理秒回 CONNECT 后上游若黑洞（TLS 数据不来），
+        // tls.connect 永不完成、promise 永挂、上层 quotaRefreshPromises 去重位被永久占位——
+        // 2026-11-25 起 Codex 卡冻结 5 天不刷新且无日志即此症。握手/收发全程走 socket 空闲超时；
+        // 隧道被掐断时兜底 resolve（resolve 幂等，重复调用无害）。
+        socket.once("close", () => {
+          resolve({ ok: false, status: 0, headers: {}, body: "", json: null, error: "proxy tunnel closed before response" });
+        });
         const req = https.request(
           target,
           {
@@ -887,7 +907,12 @@ function requestTextOnceViaProxy(proxyUrl, method, target, body = "", headers = 
             timeout,
             // agent 必须保持未设置：node 只在"无 agent + createConnection"组合下才用自定义连接，
             // agent:false 会新建默认 Agent 并把隧道 socket 无视掉（连接又会走直连）。
-            createConnection: () => tls.connect({ socket, servername: target.hostname }),
+            createConnection: () => {
+              const tlsSocket = tls.connect({ socket, servername: target.hostname });
+              tlsSocket.setTimeout(timeout);
+              tlsSocket.once("timeout", () => tlsSocket.destroy(new Error("TLS connection timed out")));
+              return tlsSocket;
+            },
           },
           (res) => {
             const chunks = [];
@@ -1850,6 +1875,7 @@ function quotaItemUnavailable(key, label, reason = "waiting") {
     value: 0,
     total: 0,
     valueLabel: state.valueLabel,
+    remainingLabel: "--",
     detail: state.detail,
     pct: 4,
   };
@@ -1894,14 +1920,11 @@ const KIMI_QUOTA_COPY = {
   waiting: { valueLabel: "--", detail: "等待 Kimi 编程套餐额度" },
 };
 
-// Gemini（Google Antigravity）额度：经 opencodex 管理接口读取——它持 Google OAuth 并解析
-// v1internal:retrieveUserQuotaSummary（Gemini/Claude 各 5h+周桶）。island 只需带本机管理
-// 令牌读 10100，不直接接触 Google 凭据。
-const OPENCODEX_QUOTA_URL = "http://127.0.0.1:10100/api/provider-quotas";
-const OPENCODEX_ADMIN_TOKEN_PATH = path.join(HOME, ".opencodex", "admin-api-token");
+// Gemini（Google Antigravity）额度：官方 `agy -p /usage` CLI 直读（4 桶 TSV），
+// island 不接触 Google 凭据，也不再经 opencodex 管理接口中转。
 const GEMINI_QUOTA_COPY = {
-  "not-connected": { valueLabel: "未配置", detail: "OpenCodex 管理令牌不可读" },
-  auth: { valueLabel: "管理令牌失效", detail: "OpenCodex 管理接口拒绝了本机令牌" },
+  "not-connected": { valueLabel: "未安装", detail: "未找到官方 agy CLI（Antigravity）" },
+  auth: { valueLabel: "票据过期", detail: "agy 登录态失效，请在 Antigravity 客户端重新登录" },
   read: { valueLabel: "无法读取额度", detail: "Gemini 接口暂不可用" },
   waiting: { valueLabel: "--", detail: "等待 Gemini 额度" },
 };
@@ -1975,6 +1998,38 @@ function geminiQuotaUnavailable(reason = "waiting") {
     { key: "gemini-weekly", label: "周额度" },
   ], reason);
 }
+
+// 严格合规封堵（无条件生效）：禁止访问 Cursor 非公开远程额度端点、SQLite token 提取与 UA 伪装。
+// 严格仅返回 8 个契约字段，不携带远程 limit/usage/reset/token/历史快照。
+function formatLocalUsageLabel(used, total) {
+  const u = Number(used);
+  if (!Number.isFinite(u) || u <= 0) return "今日暂无本地消耗";
+  const t = Number(total);
+  const pctSuffix = Number.isFinite(t) && t > 0 ? ` (${Math.min(100, Math.round((u / t) * 100))}%)` : "";
+  return `今日已用 ${formatCount(u)}${pctSuffix}`;
+}
+
+function compliantLocalOnlyQuota(key, label, detail, valueLabel = "今日暂无本地消耗") {
+  return {
+    key,
+    label,
+    status: "local-only",
+    reason: "compliant-local-only",
+    valueLabel,
+    detail,
+    pct: null,
+    items: [],
+  };
+}
+
+const COMPLIANT_LOCAL_ONLY_FEEDS = {
+  cursor: (byTool = null, total = 0) => compliantLocalOnlyQuota(
+    "cursor",
+    "Cursor",
+    "请在 Cursor 官方客户端或控制台查看剩余额度",
+    formatLocalUsageLabel(Number(byTool?.cursor || 0), total),
+  ),
+};
 
 function moneyVal(value) {
   if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -2941,8 +2996,16 @@ async function fetchZaiQuota(accounts = enabledZaiAccounts()) {
   return bestPartial || lastError;
 }
 
+// Gemini 额度只有 5h/周两个粗粒度桶，分钟级新鲜度无意义，成功缓存单独放宽到 30min；
+// 其余 provider 维持 5min。auth/not-connected 仍 30min 退避；网络 read 错误仍 30s。
+const QUOTA_GEMINI_OK_TTL_MS = 30 * 60 * 1000;
+
 function quotaCacheTtl(feed) {
-  return feed?.status === "ok" ? QUOTA_CACHE_TTL_MS : QUOTA_ERROR_CACHE_TTL_MS;
+  if (feed?.status === "ok") {
+    return feed?.key === "gemini" ? QUOTA_GEMINI_OK_TTL_MS : QUOTA_CACHE_TTL_MS;
+  }
+  if (feed?.reason === "auth" || feed?.reason === "not-connected") return QUOTA_AUTH_BACKOFF_TTL_MS;
+  return QUOTA_ERROR_CACHE_TTL_MS;
 }
 
 function staleUsagePeriod(period, fallbackCapturedAt = "", now = Date.now()) {
@@ -3162,8 +3225,10 @@ async function refreshZaiQuota(accounts, fingerprint) {
     const lastAttemptAt = new Date().toISOString();
     let fresh;
     try {
-      fresh = await fetchZaiQuota(accounts);
-    } catch {
+      fresh = await withFetchDeadline(fetchZaiQuota(accounts));
+    } catch (error) {
+      // 死线/未知异常必须留痕：静默 catch 曾让冻结卡 5 天无任何日志可查（2026-11-25 Codex）。
+      logIslandEvent("zai quota refresh failed", { status: 0, error: String(error?.message || "unknown").slice(0, 120) });
       fresh = zaiQuotaUnavailable("read");
     }
     fresh = { ...fresh, lastAttemptAt };
@@ -3198,12 +3263,14 @@ async function cachedZaiQuota() {
         : "not-connected",
   };
   if (quotaCache.zai && quotaCache.fingerprint === fingerprint
+    && feedFreshEnoughForCache(quotaCache.zai)
     && Date.now() - quotaCache.at < quotaCacheTtl(quotaCache.zai)) {
     return normalizeZaiFeedFreshness(quotaCache.zai);
   }
   const lastGood = storedZaiSnapshot(fingerprint);
   void refreshZaiQuota(accounts, fingerprint);
   if (lastGood) {
+    if (zaiSnapshotFreshEnough(lastGood)) return { ...lastGood };
     return retainLastGoodZaiQuota(
       { key: "glm", status: "partial", detail: "正在刷新 Z.ai 数据", usageTrend: emptyZaiUsageTrend("read") },
       lastGood,
@@ -3309,7 +3376,8 @@ function readSqliteItemValue(dbPath, key) {
 }
 
 function readCursorAccessToken() {
-  return readSqliteItemValue(cursorStateDbPath(), CURSOR_ACCESS_TOKEN_KEY);
+  // 严格合规：无条件禁止从 Cursor state.vscdb 提取内部 token。
+  return null;
 }
 
 function loadGrokCliAuth(now = Date.now()) {
@@ -3384,6 +3452,45 @@ function retainLastGoodProviderQuota(fresh, lastGood, staleAt = new Date().toISO
   };
 }
 
+// 例行后台刷新在途（缓存 TTL 到期、请求尚未返回）≠ 数据不可用。此前每次 TTL 到期都会把卡片
+// 渲染成「数据暂旧 · 正在刷新 X 额度 · 正在显示最近成功数据」，6 张卡错峰刷新、托盘高频轮询，
+// 用户几乎总能撞见，误以为服务频繁不可用。现在只要最近成功快照仍在 12h 新鲜窗内就原样返回
+// （静默刷新）；超龄才降级为原保留逻辑。真实读取失败走各自的 retainLastGood* 失败路径，措辞不变。
+function zaiSnapshotFreshEnough(feed) {
+  const capturedAt = Date.parse(feed?.capturedAt || feed?.lastSuccessfulAt || "");
+  return Number.isFinite(capturedAt) && Date.now() - capturedAt <= ZAI_STALE_MAX_AGE_MS;
+}
+
+// ok/stale 缓存必须"保熟"：capturedAt 超 12h 一律不准直出（哪怕错误 TTL 未到）。
+// 防任何未来的刷新冻结把 5 天前的数据标 ok 摆在卡上（2026-11-25~11-30 Codex 即此症）。
+// 错误 feed 没有 capturedAt，照自身 TTL 走。
+function feedFreshEnoughForCache(feed) {
+  if (!["ok", "stale"].includes(String(feed?.status || ""))) return true;
+  return zaiSnapshotFreshEnough(feed);
+}
+
+// 刷新硬死线：任何网络层未知永挂都到此为止。超时 reject 落各 refresh 的 catch
+// （read-unavailable），缓存照常推进、quotaRefreshPromises 去重位必然释放。
+function withFetchDeadline(promise, ms = QUOTA_FETCH_DEADLINE_MS) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`quota fetch deadline exceeded (${ms}ms)`)), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function retainRefreshingProviderQuota(lastGood, label = "") {
+  if (zaiSnapshotFreshEnough(lastGood)) return { ...lastGood };
+  return retainLastGoodProviderQuota(
+    { key: lastGood?.key, status: "partial", detail: `正在刷新${label ? ` ${label}` : ""}额度` },
+    lastGood,
+  );
+}
+
 function selectProviderQuotaSnapshot(fingerprint, cache, snapshots, unavailable, now = Date.now()) {
   if (!fingerprint || fingerprint === "not-connected") return unavailable("not-connected");
   if (cache?.feed && cache.fingerprint === fingerprint) return cache.feed;
@@ -3399,6 +3506,7 @@ function selectProviderQuotaSnapshot(fingerprint, cache, snapshots, unavailable,
 }
 
 async function fetchCursorQuota(token) {
+  return COMPLIANT_LOCAL_ONLY_FEEDS.cursor();
   const headers = {
     authorization: `Bearer ${token}`,
     "Content-Type": "application/json",
@@ -3440,6 +3548,7 @@ async function fetchGrokQuota(auth) {
 }
 
 async function refreshCursorQuota(token, fingerprint) {
+  return COMPLIANT_LOCAL_ONLY_FEEDS.cursor();
   const refreshKey = `cursor:${fingerprint}`;
   const activeRefresh = quotaRefreshPromises.get(refreshKey);
   if (activeRefresh) return activeRefresh;
@@ -3447,8 +3556,10 @@ async function refreshCursorQuota(token, fingerprint) {
     const lastAttemptAt = new Date().toISOString();
     let fresh;
     try {
-      fresh = await fetchCursorQuota(token);
-    } catch {
+      fresh = await withFetchDeadline(fetchCursorQuota(token));
+    } catch (error) {
+      // 死线/未知异常必须留痕：静默 catch 曾让冻结卡 5 天无任何日志可查（2026-11-25 Codex）。
+      logIslandEvent("cursor quota refresh failed", { status: 0, error: String(error?.message || "unknown").slice(0, 120) });
       fresh = cursorQuotaUnavailable("read");
     }
     fresh = { ...fresh, lastAttemptAt };
@@ -3479,8 +3590,10 @@ async function refreshGrokQuota(auth) {
     const lastAttemptAt = new Date().toISOString();
     let fresh;
     try {
-      fresh = await fetchGrokQuota(auth);
-    } catch {
+      fresh = await withFetchDeadline(fetchGrokQuota(auth));
+    } catch (error) {
+      // 死线/未知异常必须留痕：静默 catch 曾让冻结卡 5 天无任何日志可查（2026-11-25 Codex）。
+      logIslandEvent("grok quota refresh failed", { status: 0, error: String(error?.message || "unknown").slice(0, 120) });
       fresh = grokQuotaUnavailable("read");
     }
     fresh = { ...fresh, lastAttemptAt };
@@ -3503,6 +3616,7 @@ async function refreshGrokQuota(auth) {
 }
 
 async function cachedCursorQuota() {
+  return COMPLIANT_LOCAL_ONLY_FEEDS.cursor();
   const dbPath = cursorStateDbPath();
   if (!fs.existsSync(dbPath)) {
     const feed = cursorQuotaUnavailable("not-connected");
@@ -3528,6 +3642,7 @@ async function cachedCursorQuota() {
   if (
     cursorQuotaCache.feed
     && cursorQuotaCache.fingerprint === fingerprint
+    && feedFreshEnoughForCache(cursorQuotaCache.feed)
     && Date.now() - cursorQuotaCache.at < quotaCacheTtl(cursorQuotaCache.feed)
   ) {
     return cursorQuotaCache.feed;
@@ -3535,10 +3650,7 @@ async function cachedCursorQuota() {
   const lastGood = cursorLastGoodByAccount.get(fingerprint) || state.cursorSnapshots?.[fingerprint];
   void refreshCursorQuota(token, fingerprint);
   if (lastGood) {
-    return retainLastGoodProviderQuota(
-      { key: "cursor", status: "partial", detail: "正在刷新 Cursor 额度" },
-      lastGood,
-    );
+    return retainRefreshingProviderQuota(lastGood, "Cursor");
   }
   return cursorQuotaUnavailable("waiting");
 }
@@ -3561,6 +3673,7 @@ async function cachedGrokQuota() {
   if (
     grokQuotaCache.feed
     && grokQuotaCache.fingerprint === auth.fingerprint
+    && feedFreshEnoughForCache(grokQuotaCache.feed)
     && Date.now() - grokQuotaCache.at < quotaCacheTtl(grokQuotaCache.feed)
   ) {
     return grokQuotaCache.feed;
@@ -3568,15 +3681,13 @@ async function cachedGrokQuota() {
   const lastGood = grokLastGoodByAccount.get(auth.fingerprint) || state.grokSnapshots?.[auth.fingerprint];
   void refreshGrokQuota(auth);
   if (lastGood) {
-    return retainLastGoodProviderQuota(
-      { key: "grok", status: "partial", detail: "正在刷新 Grok 额度" },
-      lastGood,
-    );
+    return retainRefreshingProviderQuota(lastGood, "Grok");
   }
   return grokQuotaUnavailable("waiting");
 }
 
 function peekCursorQuota() {
+  return COMPLIANT_LOCAL_ONLY_FEEDS.cursor();
   if (cursorRuntime.source === "test-state") {
     return selectProviderQuotaSnapshot(
       cursorRuntime.fingerprint,
@@ -3643,8 +3754,10 @@ async function refreshCodexQuota(auth) {
     const lastAttemptAt = new Date().toISOString();
     let fresh;
     try {
-      fresh = await fetchCodexQuota(auth);
-    } catch {
+      fresh = await withFetchDeadline(fetchCodexQuota(auth));
+    } catch (error) {
+      // 死线/未知异常必须留痕：静默 catch 曾让冻结卡 5 天无任何日志可查（2026-11-25 Codex）。
+      logIslandEvent("codex quota refresh failed", { status: 0, error: String(error?.message || "unknown").slice(0, 120) });
       fresh = codexQuotaUnavailable("read");
     }
     fresh = { ...fresh, lastAttemptAt };
@@ -3678,6 +3791,7 @@ async function cachedCodexQuota() {
   if (
     codexQuotaCache.feed
     && codexQuotaCache.fingerprint === auth.fingerprint
+    && feedFreshEnoughForCache(codexQuotaCache.feed)
     && Date.now() - codexQuotaCache.at < quotaCacheTtl(codexQuotaCache.feed)
   ) {
     return codexQuotaCache.feed;
@@ -3685,10 +3799,7 @@ async function cachedCodexQuota() {
   const lastGood = codexLastGoodByAccount.get(auth.fingerprint) || state.codexSnapshots?.[auth.fingerprint];
   void refreshCodexQuota(auth);
   if (lastGood) {
-    return retainLastGoodProviderQuota(
-      { key: "codex", status: "partial", detail: "正在刷新 Codex 额度" },
-      lastGood,
-    );
+    return retainRefreshingProviderQuota(lastGood, "Codex");
   }
   return codexQuotaUnavailable("waiting");
 }
@@ -3765,24 +3876,177 @@ function buildGeminiQuotaFeed(payload) {
   };
 }
 
-async function fetchGeminiQuota(token) {
-  if (!token) return geminiQuotaUnavailable("not-connected");
-  const headers = {
-    "x-opencodex-api-key": token,
-    accept: "application/json",
-    "user-agent": "opentoken-island/0.1",
-  };
-  const resp = await requestTextWithRetry("GET", OPENCODEX_QUOTA_URL, "", headers, 15000, 2);
-  if (resp.status === 401 || resp.status === 403) return geminiQuotaUnavailable("auth");
-  if (!resp.ok || !plainObject(resp.json)) {
-    logIslandEvent("gemini quota refresh failed", { status: Number(resp.status || 0) });
-    return geminiQuotaUnavailable("read");
+const AGY_USAGE_ARGS = ["-p", "/usage", "--print-timeout", "20s", "--output-format", "text"];
+const AGY_QUOTA_FINGERPRINT = "agy-cli";
+
+// agy 二进制白名单：只认装在标准用户目录里的官方 CLI，PATH 上的同名可执行一律不碰。
+// Windows 上 %LOCALAPPDATA%\agy\bin 与 %USERPROFILE%\.local\bin 是官方安装位；大小写
+// 不敏感（实机装的是 agy.EXE），路径统一小写归一后比对。X_OK 在 Windows 等价 F_OK。
+function allowedAgyDirs({ platform = process.platform, env = process.env, homeDir = env.HOME || env.USERPROFILE || os.homedir() } = {}) {
+  const candidateDirs = platform === "win32"
+    ? [
+        path.join(env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"), "agy", "bin"),
+        path.join(homeDir, ".local", "bin"),
+      ]
+    : [
+        path.join(homeDir, ".local", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+      ];
+  const norm = (d) => (platform === "win32" ? d.toLowerCase() : d);
+  const dirs = new Set();
+  for (const dir of candidateDirs) {
+    dirs.add(norm(path.resolve(dir)));
+    try {
+      dirs.add(norm(fs.realpathSync(dir)));
+    } catch {
+      // Directory may not exist yet; keep resolved form.
+    }
   }
-  return buildGeminiQuotaFeed(resp.json);
+  return dirs;
 }
 
-async function refreshGeminiQuota(token) {
-  const fingerprint = "antigravity";
+function resolveAllowedAgy(candidate, allowedDirs, { platform = process.platform, fromEnv = false } = {}) {
+  const raw = String(candidate || "").trim();
+  const expectedName = platform === "win32" ? "agy.exe" : "agy";
+  if (!raw || path.basename(raw).toLowerCase() !== expectedName) {
+    if (fromEnv && raw) logIslandEvent("agy binary override rejected", { reason: "unallowed-or-missing" });
+    return "";
+  }
+  let real;
+  try {
+    real = fs.realpathSync(raw);
+    fs.accessSync(real, platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK);
+  } catch {
+    if (fromEnv) logIslandEvent("agy binary override rejected", { reason: "unallowed-or-missing" });
+    return "";
+  }
+  const realName = platform === "win32" ? expectedName : path.basename(real);
+  if (path.basename(real).toLowerCase() !== realName) {
+    if (fromEnv) logIslandEvent("agy binary override rejected", { reason: "unallowed-or-missing" });
+    return "";
+  }
+  const realDir = path.dirname(real);
+  if (!allowedDirs.has(platform === "win32" ? realDir.toLowerCase() : realDir)) {
+    if (fromEnv) logIslandEvent("agy binary override rejected", { reason: "unallowed-or-missing" });
+    return "";
+  }
+  return real;
+}
+
+function findAgyBinary(options = {}) {
+  const allowedDirs = allowedAgyDirs(options);
+  const env = options.env || process.env;
+  const fromEnv = resolveAllowedAgy(env.OPENTOKEN_AGY_BIN, allowedDirs, { platform: options.platform || process.platform, fromEnv: true });
+  if (fromEnv) return fromEnv;
+  const homeDir = env.HOME || env.USERPROFILE || os.homedir();
+  const platform = options.platform || process.platform;
+  const candidateDirs = platform === "win32"
+    ? [
+        path.join(env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"), "agy", "bin"),
+        path.join(homeDir, ".local", "bin"),
+      ]
+    : [
+        path.join(homeDir, ".local", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+      ];
+  for (const dir of candidateDirs) {
+    const found = resolveAllowedAgy(path.join(dir, platform === "win32" ? "agy.exe" : "agy"), allowedDirs, { platform });
+    if (found) return found;
+  }
+  return "";
+}
+
+const AGY_BUCKET_MAP = {
+  "Gemini Models\tFive Hour Limit Remaining": { key: "gemini-5h", label: "Gemini 5小时" },
+  "Gemini Models\tWeekly Limit Remaining": { key: "gemini-weekly", label: "Gemini 周额度" },
+  "Claude and GPT models\tFive Hour Limit Remaining": { key: "agy-3p-5h", label: "Claude/GPT 5小时" },
+  "Claude and GPT models\tWeekly Limit Remaining": { key: "agy-3p-weekly", label: "Claude/GPT 周额度" },
+};
+const AGY_BUCKET_ORDER = ["gemini-5h", "gemini-weekly", "agy-3p-5h", "agy-3p-weekly"];
+
+// 官方 `agy -p /usage` 的 4 行 TSV：任何一行缺列/重复/百分比畸形都整体拒绝（返回 null），
+// 绝不渲染半张卡。resetTs <= 86400000 是额度未动的 1970-01-01 哨兵，置空 reset 文案。
+function parseAgyUsageOutput(stdout) {
+  const lines = String(stdout || "").split(/\r?\n/);
+  const byKey = new Map();
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const cols = trimmed.split("\t");
+    if (cols.length !== 4) continue;
+    const [group, windowLabel, remainingStr, resetIso] = cols.map((c) => c.trim());
+    const meta = AGY_BUCKET_MAP[`${group}\t${windowLabel}`];
+    if (!meta) continue;
+    if (byKey.has(meta.key)) return null;
+    if (!/^\d+(?:\.\d+)?%$/.test(remainingStr)) return null;
+    const remainingPct = Number.parseFloat(remainingStr);
+    if (!Number.isFinite(remainingPct) || remainingPct < 0 || remainingPct > 100) return null;
+    const resetTs = Date.parse(resetIso);
+    if (!Number.isFinite(resetTs)) return null;
+    const resetLabel = resetTs <= 86400000 ? "" : `${formatResetTime(resetIso)} 重置`;
+    const usedPct = clampPercent(100 - remainingPct);
+    const remainingRounded = Math.max(0, Math.min(100, Math.round(remainingPct)));
+    const remainingLabel = `剩余 ${remainingRounded}%`;
+    byKey.set(meta.key, {
+      key: meta.key,
+      label: meta.label,
+      status: "ok",
+      value: Math.round(usedPct),
+      total: 100,
+      valueLabel: remainingLabel,
+      remainingLabel,
+      resetLabel,
+      detail: resetLabel ? `${remainingLabel} · ${resetLabel}` : remainingLabel,
+      pct: Math.max(4, Math.min(100, Math.round(usedPct))),
+      resetAt: resetTs <= 86400000 ? "" : resetIso,
+    });
+  }
+  if (byKey.size !== AGY_BUCKET_ORDER.length) return null;
+  const items = AGY_BUCKET_ORDER.map((k) => byKey.get(k)).filter(Boolean);
+  if (items.length !== AGY_BUCKET_ORDER.length) return null;
+  const primary = byKey.get("gemini-5h");
+  if (!primary) return null;
+  return {
+    key: "gemini",
+    label: "Antigravity (agy)",
+    status: "ok",
+    reason: "",
+    value: primary.value,
+    total: primary.total,
+    valueLabel: primary.remainingLabel,
+    detail: primary.detail,
+    pct: primary.pct,
+    items,
+  };
+}
+
+async function fetchGeminiQuota() {
+  const agyBin = findAgyBinary();
+  if (!agyBin) return geminiQuotaUnavailable("not-connected");
+  const result = await run(agyBin, AGY_USAGE_ARGS, 25000);
+  if (!result.ok) {
+    logIslandEvent("agy quota refresh failed", {
+      code: Number(result.code || 0),
+      timedOut: Boolean(result.timedOut),
+      error: String(result.stderr || result.message || "agy usage failed").trim().slice(0, 120),
+    });
+    return geminiQuotaUnavailable("read");
+  }
+  const feed = parseAgyUsageOutput(result.stdout);
+  if (!feed) {
+    logIslandEvent("agy quota refresh failed", {
+      code: 0,
+      error: "parseAgyUsageOutput returned null",
+    });
+    return geminiQuotaUnavailable("read");
+  }
+  return feed;
+}
+
+async function refreshGeminiQuota() {
+  const fingerprint = AGY_QUOTA_FINGERPRINT;
   const refreshKey = `gemini:${fingerprint}`;
   const activeRefresh = quotaRefreshPromises.get(refreshKey);
   if (activeRefresh) return activeRefresh;
@@ -3790,16 +4054,19 @@ async function refreshGeminiQuota(token) {
     const lastAttemptAt = new Date().toISOString();
     let fresh;
     try {
-      fresh = await fetchGeminiQuota(token);
-    } catch {
+      fresh = await withFetchDeadline(fetchGeminiQuota(), 30000);
+    } catch (error) {
+      // 死线/未知异常必须留痕：静默 catch 曾让冻结卡 5 天无任何日志可查（2026-11-25 Codex）。
+      logIslandEvent("agy quota refresh failed", { status: 0, error: String(error?.message || "unknown").slice(0, 120) });
       fresh = geminiQuotaUnavailable("read");
     }
     fresh = { ...fresh, lastAttemptAt };
     if (fresh.status === "ok") {
       fresh = { ...fresh, capturedAt: lastAttemptAt, lastSuccessfulAt: lastAttemptAt };
-      geminiLastGoodByAccount.set(fingerprint, fresh);
-    } else {
-      const lastGood = geminiLastGoodByAccount.get(fingerprint);
+      state.geminiActiveFingerprint = fingerprint;
+      persistProviderQuota("geminiSnapshots", geminiLastGoodByAccount, fingerprint, fresh);
+    } else if (fresh.reason !== "not-connected") {
+      const lastGood = geminiLastGoodByAccount.get(fingerprint) || state.geminiSnapshots?.[fingerprint];
       fresh = retainLastGoodProviderQuota(fresh, lastGood, lastAttemptAt);
     }
     geminiQuotaCache = { at: Date.now(), fingerprint, feed: fresh };
@@ -3814,28 +4081,27 @@ async function refreshGeminiQuota(token) {
 }
 
 async function cachedGeminiQuota() {
-  const token = loadOpenCodexAdminToken();
-  if (!token) {
+  const agyBin = findAgyBinary();
+  if (!agyBin) {
     const feed = geminiQuotaUnavailable("not-connected");
     geminiRuntime = { fingerprint: "not-connected", source: "missing" };
     geminiQuotaCache = { at: Date.now(), fingerprint: "not-connected", feed };
     return feed;
   }
-  geminiRuntime = { fingerprint: "antigravity", source: "opencodex" };
+  const fingerprint = AGY_QUOTA_FINGERPRINT;
+  geminiRuntime = { fingerprint, source: "agy-cli" };
   if (
     geminiQuotaCache.feed
-    && geminiQuotaCache.fingerprint === "antigravity"
+    && geminiQuotaCache.fingerprint === fingerprint
+    && feedFreshEnoughForCache(geminiQuotaCache.feed)
     && Date.now() - geminiQuotaCache.at < quotaCacheTtl(geminiQuotaCache.feed)
   ) {
     return geminiQuotaCache.feed;
   }
-  void refreshGeminiQuota(token);
-  const lastGood = geminiLastGoodByAccount.get("antigravity");
+  const lastGood = geminiLastGoodByAccount.get(fingerprint) || state.geminiSnapshots?.[fingerprint];
+  void refreshGeminiQuota();
   if (lastGood) {
-    return retainLastGoodProviderQuota(
-      { key: "gemini", status: "partial", detail: "正在刷新 Gemini 额度" },
-      lastGood,
-    );
+    return retainRefreshingProviderQuota(lastGood, "Antigravity (agy)");
   }
   return geminiQuotaUnavailable("waiting");
 }
@@ -3845,14 +4111,15 @@ function peekGeminiQuota() {
     return selectProviderQuotaSnapshot(
       geminiRuntime.fingerprint,
       geminiQuotaCache,
-      {},
+      state.geminiSnapshots || {},
       geminiQuotaUnavailable,
     );
   }
-  void cachedGeminiQuota();
+  if (geminiQuotaCache.feed && geminiQuotaCache.feed.status === "ok") return geminiQuotaCache.feed;
+  if (!findAgyBinary()) return geminiQuotaUnavailable("not-connected");
+  const lastGood = geminiLastGoodByAccount.get(AGY_QUOTA_FINGERPRINT) || state.geminiSnapshots?.[AGY_QUOTA_FINGERPRINT];
   if (geminiQuotaCache.feed) return geminiQuotaCache.feed;
-  const lastGood = geminiLastGoodByAccount.get("antigravity");
-  if (lastGood) return retainLastGoodProviderQuota({ key: "gemini", status: "partial", detail: "正在刷新 Gemini 额度" }, lastGood);
+  if (lastGood) return retainRefreshingProviderQuota(lastGood, "Antigravity (agy)");
   return geminiQuotaUnavailable("waiting");
 }
 
@@ -3881,8 +4148,10 @@ async function refreshKimiQuota(auth) {
     const lastAttemptAt = new Date().toISOString();
     let fresh;
     try {
-      fresh = await fetchKimiQuota(auth);
-    } catch {
+      fresh = await withFetchDeadline(fetchKimiQuota(auth));
+    } catch (error) {
+      // 死线/未知异常必须留痕：静默 catch 曾让冻结卡 5 天无任何日志可查（2026-11-25 Codex）。
+      logIslandEvent("kimi quota refresh failed", { status: 0, error: String(error?.message || "unknown").slice(0, 120) });
       fresh = kimiQuotaUnavailable("read");
     }
     fresh = { ...fresh, lastAttemptAt };
@@ -3916,6 +4185,7 @@ async function cachedKimiQuota() {
   if (
     kimiQuotaCache.feed
     && kimiQuotaCache.fingerprint === auth.fingerprint
+    && feedFreshEnoughForCache(kimiQuotaCache.feed)
     && Date.now() - kimiQuotaCache.at < quotaCacheTtl(kimiQuotaCache.feed)
   ) {
     return kimiQuotaCache.feed;
@@ -3923,10 +4193,7 @@ async function cachedKimiQuota() {
   const lastGood = kimiLastGoodByAccount.get(auth.fingerprint) || state.kimiSnapshots?.[auth.fingerprint];
   void refreshKimiQuota(auth);
   if (lastGood) {
-    return retainLastGoodProviderQuota(
-      { key: "kimi", status: "partial", detail: "正在刷新 Kimi 额度" },
-      lastGood,
-    );
+    return retainRefreshingProviderQuota(lastGood, "Kimi");
   }
   return kimiQuotaUnavailable("waiting");
 }
@@ -4010,7 +4277,7 @@ function codexQuotaFromTools(byTool = {}, total = 0) {
 async function quotaFeeds(byTool = {}, total = 0) {
   return [
     peekZaiQuota(),
-    peekCursorQuota(),
+    COMPLIANT_LOCAL_ONLY_FEEDS.cursor(byTool, total),
     peekGrokQuota(),
     peekCodexQuota(),
     peekKimiQuota(),
@@ -6001,6 +6268,7 @@ async function backgroundTick({ force = false } = {}) {
     grokQuotaCache.at = 0;
     codexQuotaCache.at = 0;
     kimiQuotaCache.at = 0;
+    geminiQuotaCache.at = 0;
     leaderboardAutoRefresh.at = 0;
   }
   const jobs = [];
@@ -6015,6 +6283,7 @@ async function backgroundTick({ force = false } = {}) {
   jobs.push(cachedGrokQuota().catch(() => null));
   jobs.push(cachedCodexQuota().catch(() => null));
   jobs.push(cachedKimiQuota().catch(() => null));
+  jobs.push(cachedGeminiQuota().catch(() => null));
   jobs.push(refreshServiceStatusInBackground().catch(() => null));
   const board = currentLeaderboardSnapshot(today);
   const uploadSummary = currentUploadSummary(today);
@@ -6134,6 +6403,27 @@ module.exports = {
   kimiQuotaUnavailable,
   kimiWindowMeta,
   loadKimiCodingAuth,
+  geminiQuotaUnavailable,
+  compliantLocalOnlyQuota,
+  COMPLIANT_LOCAL_ONLY_FEEDS,
+  formatLocalUsageLabel,
+  allowedAgyDirs,
+  resolveAllowedAgy,
+  findAgyBinary,
+  parseAgyUsageOutput,
+  readCursorAccessToken,
+  cursorStateDbPath,
+  peekCursorQuota,
+  cachedCursorQuota,
+  fetchGeminiQuota,
+  cachedGeminiQuota,
+  peekGeminiQuota,
+  quotaCacheTtl,
+  withFetchDeadline,
+  feedFreshEnoughForCache,
+  zaiQuotaUnavailable,
+  normalizeLoadedState,
+  backgroundTick,
   resolveConfiguredSecret,
   isolateAccountState,
   buildSyncFacts,
@@ -6222,6 +6512,14 @@ module.exports = {
     kimiRuntime = kimiFingerprint ? { fingerprint: kimiFingerprint, source: "test-state" } : { fingerprint: "", source: "unknown" };
     kimiLastGoodByAccount.clear();
     if (kimiSnapshot) kimiLastGoodByAccount.set(kimiFingerprint, kimiSnapshot);
+    const geminiFingerprint = String(next?.geminiActiveFingerprint || "");
+    const geminiSnapshot = geminiFingerprint ? next?.geminiSnapshots?.[geminiFingerprint] : null;
+    geminiQuotaCache = geminiSnapshot
+      ? { at: Date.now(), fingerprint: geminiFingerprint, feed: geminiSnapshot }
+      : { at: 0, fingerprint: "", feed: null };
+    geminiRuntime = geminiFingerprint ? { fingerprint: geminiFingerprint, source: "test-state" } : { fingerprint: "", source: "unknown" };
+    geminiLastGoodByAccount.clear();
+    if (geminiSnapshot) geminiLastGoodByAccount.set(geminiFingerprint, geminiSnapshot);
     zaiLastGoodByAccount.clear();
     if (snapshot) zaiLastGoodByAccount.set(fingerprint, snapshot);
   },

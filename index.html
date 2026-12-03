@@ -385,6 +385,7 @@
 
     function quotaRemainingText(item) {
       if (item.remainingLabel) return item.remainingLabel;
+      if (['not-connected', 'error', 'waiting'].includes(item.status) || (Number(item.pct) === 4 && item.status !== 'ok')) return '--';
       const pct = Number(item.pct);
       if (Number.isFinite(pct)) return '剩余 ' + Math.max(0, 100 - Math.round(pct)) + '%';
       return '--';

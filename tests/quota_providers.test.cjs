@@ -1,5 +1,7 @@
 const assert = require("assert");
 const path = require("path");
+const fs = require("fs");
+const os = require("os");
 
 const server = require(path.resolve(__dirname, "..", "server.js"));
 const {
@@ -16,6 +18,25 @@ const {
   grokQuotaUnavailable,
   selectCodexCliAuth,
   selectGrokCliAuth,
+  zaiQuotaUnavailable,
+  geminiQuotaUnavailable,
+  compliantLocalOnlyQuota,
+  COMPLIANT_LOCAL_ONLY_FEEDS,
+  formatLocalUsageLabel,
+  allowedAgyDirs,
+  resolveAllowedAgy,
+  findAgyBinary,
+  parseAgyUsageOutput,
+  readCursorAccessToken,
+  cursorStateDbPath,
+  peekCursorQuota,
+  fetchGeminiQuota,
+  normalizeLoadedState,
+  setState,
+  getState,
+  quotaCacheTtl,
+  withFetchDeadline,
+  feedFreshEnoughForCache,
 } = server;
 
 assert.equal(typeof buildCodexQuotaFeed, "function", "must export buildCodexQuotaFeed");
@@ -333,4 +354,323 @@ assert.ok(
   "an unresolved placeholder must count as not-configured, never as a bearer token"
 );
 
-console.log("quota providers ok");
+// ---- 11-30 ~ 12-03 sync：agy 4 桶 / Cursor local-only / TTL & 死线（PLAN-003/004/010/012/014）----
+
+// 1. parseAgyUsageOutput：官方 `agy -p /usage` 4 桶 TSV 解析契约
+const agyFourBucket = parseAgyUsageOutput([
+  "Gemini Models\tFive Hour Limit Remaining\t80%\t1970-01-01T00:00:00Z",
+  "Gemini Models\tWeekly Limit Remaining\t50.5%\t2026-12-10T00:00:00Z",
+  "Claude and GPT models\tFive Hour Limit Remaining\t90%\t1970-01-01T00:00:00Z",
+  "Claude and GPT models\tWeekly Limit Remaining\t10%\t2026-12-15T00:00:00Z",
+].join("\n"));
+assert.ok(agyFourBucket, "4-bucket LF TSV must parse");
+assert.equal(agyFourBucket.key, "gemini");
+assert.equal(agyFourBucket.label, "Antigravity (agy)");
+assert.equal(agyFourBucket.status, "ok");
+assert.equal(agyFourBucket.items.length, 4);
+assert.deepEqual(
+  agyFourBucket.items.map((item) => item.key),
+  ["gemini-5h", "gemini-weekly", "agy-3p-5h", "agy-3p-weekly"],
+  "bucket order must be fixed: gemini 5h/weekly then Claude/GPT 5h/weekly",
+);
+assert.deepEqual(
+  agyFourBucket.items.map((item) => item.label),
+  ["Gemini 5小时", "Gemini 周额度", "Claude/GPT 5小时", "Claude/GPT 周额度"],
+);
+assert.equal(agyFourBucket.items[0].remainingLabel, "剩余 80%");
+assert.equal(agyFourBucket.items[1].remainingLabel, "剩余 51%");
+// 1970-01-01 全量哨兵：reset 文案与 resetAt 置空；真实未来时间保留「重置」文案
+assert.equal(agyFourBucket.items[0].resetLabel, "");
+assert.equal(agyFourBucket.items[0].resetAt, "");
+assert.match(agyFourBucket.items[1].resetLabel, /重置/);
+assert.equal(agyFourBucket.items[1].resetAt, "2026-12-10T00:00:00Z");
+assert.equal(agyFourBucket.valueLabel, "剩余 80%", "card headline must mirror the primary gemini-5h row");
+
+const agyCrlf = parseAgyUsageOutput([
+  "Gemini Models\tFive Hour Limit Remaining\t 75% \t1970-01-01T00:00:00Z",
+  "Gemini Models\tWeekly Limit Remaining\t50%\t2026-12-10T00:00:00Z",
+  "Claude and GPT models\tFive Hour Limit Remaining\t90%\t1970-01-01T00:00:00Z",
+  "Claude and GPT models\tWeekly Limit Remaining\t10%\t2026-12-15T00:00:00Z",
+].join("\r\n"));
+assert.ok(agyCrlf, "Windows CRLF + surrounding spaces must parse");
+assert.equal(agyCrlf.items[0].remainingLabel, "剩余 75%");
+
+assert.equal(
+  parseAgyUsageOutput([
+    "Gemini Models\tFive Hour Limit Remaining\t80%\t1970-01-01T00:00:00Z",
+    "Gemini Models\tFive Hour Limit Remaining\t80%\t1970-01-01T00:00:00Z",
+    "Gemini Models\tWeekly Limit Remaining\t50%\t2026-12-10T00:00:00Z",
+    "Claude and GPT models\tFive Hour Limit Remaining\t90%\t1970-01-01T00:00:00Z",
+    "Claude and GPT models\tWeekly Limit Remaining\t10%\t2026-12-15T00:00:00Z",
+  ].join("\n")),
+  null,
+  "duplicate bucket rows must reject the whole output",
+);
+assert.equal(parseAgyUsageOutput("Gemini Models\tFive Hour Limit Remaining\t80%\t1970-01-01T00:00:00Z"), null, "<4 rows must reject");
+assert.equal(parseAgyUsageOutput(""), null, "empty output must reject");
+assert.equal(
+  parseAgyUsageOutput([
+    "Gemini Models\tFive Hour Limit Remaining\t80 %%\t1970-01-01T00:00:00Z",
+    "Gemini Models\tWeekly Limit Remaining\t50%\t2026-12-10T00:00:00Z",
+    "Claude and GPT models\tFive Hour Limit Remaining\t90%\t1970-01-01T00:00:00Z",
+    "Claude and GPT models\tWeekly Limit Remaining\t10%\t2026-12-15T00:00:00Z",
+  ].join("\n")),
+  null,
+  "malformed percentage must reject",
+);
+assert.equal(
+  parseAgyUsageOutput([
+    "Gemini Models\tFive Hour Limit Remaining\tnot-a-pct\t1970-01-01T00:00:00Z",
+    "Gemini Models\tWeekly Limit Remaining\t50%\t2026-12-10T00:00:00Z",
+    "Claude and GPT models\tFive Hour Limit Remaining\t90%\t1970-01-01T00:00:00Z",
+    "Claude and GPT models\tWeekly Limit Remaining\t10%\t2026-12-15T00:00:00Z",
+  ].join("\n")),
+  null,
+  "non-numeric percentage must reject",
+);
+
+// 2. findAgyBinary / resolveAllowedAgy：白名单目录 + OPENTOKEN_AGY_BIN 覆盖契约
+const fakeEnv = {
+  HOME: os.homedir(),
+  USERPROFILE: os.homedir(),
+  LOCALAPPDATA: path.join(os.homedir(), "AppData", "Local"),
+};
+const winAllowedDirs = allowedAgyDirs({ platform: "win32", env: fakeEnv });
+assert.ok(winAllowedDirs instanceof Set);
+assert.ok(
+  [...winAllowedDirs].every((dir) => dir === dir.toLowerCase()),
+  "Windows allowed dirs must be normalized lowercase",
+);
+assert.ok(
+  [...winAllowedDirs].some((dir) => dir.endsWith("agy\\bin")),
+  "Windows whitelist must include %LOCALAPPDATA%\\agy\\bin",
+);
+assert.ok(
+  [...winAllowedDirs].some((dir) => dir.endsWith(".local\\bin")),
+  "Windows whitelist must include %USERPROFILE%\\.local\\bin",
+);
+const posixAllowedDirs = allowedAgyDirs({ platform: "linux", env: { HOME: "/root" } });
+// 在 Windows 主机上跑测试时 path 模块是 win32 实现，POSIX 绝对路径会被加盘符前缀；
+// 这里只断言三个标准目录都进了白名单（后缀匹配），不断言平台相关的绝对形态。
+assert.ok(
+  [...posixAllowedDirs].some((dir) => dir.endsWith("usr\\local\\bin") || dir.endsWith("usr/local/bin"))
+    && [...posixAllowedDirs].some((dir) => dir.endsWith("opt\\homebrew\\bin") || dir.endsWith("opt/homebrew/bin")),
+  "POSIX whitelist must include the standard system bin dirs",
+);
+
+// 不可信目录（系统临时目录）里的同名 agy 一律拒绝
+const untrusted = resolveAllowedAgy(path.join(os.tmpdir(), "agy.exe"), winAllowedDirs, { platform: "win32" });
+assert.equal(untrusted, "", "an agy.exe in an untrusted directory must be rejected");
+const untrustedPosix = resolveAllowedAgy(path.join(os.tmpdir(), "agy"), posixAllowedDirs, { platform: "linux" });
+assert.equal(untrustedPosix, "", "an agy in an untrusted POSIX directory must be rejected");
+// 名字不对直接拒绝（不分平台）
+assert.equal(resolveAllowedAgy(path.join(os.tmpdir(), "evil.exe"), winAllowedDirs, { platform: "win32" }), "");
+assert.equal(resolveAllowedAgy("", winAllowedDirs, { platform: "win32" }), "");
+// 不存在的 OPENTOKEN_AGY_BIN：不抛异常、回退干净（不许把日志写成原始路径）
+const brokenEnv = { ...fakeEnv, OPENTOKEN_AGY_BIN: path.join(os.tmpdir(), "missing", "agy.exe") };
+assert.doesNotThrow(() => findAgyBinary({ platform: "win32", env: brokenEnv }));
+assert.equal(
+  findAgyBinary({ platform: "win32", env: brokenEnv, homeDir: os.homedir() }) === path.join(os.tmpdir(), "missing", "agy.exe"),
+  false,
+  "a broken OPENTOKEN_AGY_BIN must never win",
+);
+// 无任何白名单命中（空 allowedDirs + 无 fallback 目录）必须返回空串且不抛
+assert.equal(findAgyBinary({ platform: "linux", env: { HOME: "/nonexistent-island-home" }, homeDir: "/nonexistent-island-home" }), "");
+// 本机真实安装（C:\Users\ty\AppData\Local\agy\bin\agy.EXE，大小写不敏感）必须被找到
+const realAgy = findAgyBinary({ platform: "win32", env: fakeEnv, homeDir: os.homedir() });
+if (fs.existsSync(path.join(fakeEnv.LOCALAPPDATA, "agy", "bin"))) {
+  assert.ok(realAgy, "installed %LOCALAPPDATA%\\agy\\bin\\agy.exe must resolve on win32");
+  assert.equal(path.basename(realAgy).toLowerCase(), "agy.exe");
+}
+
+// 3. 通用 remainingLabel "--"：六张卡不可用条目全部不许出现可误读的剩余数字
+for (const [name, feed] of Object.entries({
+  zai: zaiQuotaUnavailable(),
+  cursor: cursorQuotaUnavailable(),
+  grok: grokQuotaUnavailable(),
+  codex: codexQuotaUnavailable(),
+  kimi: kimiQuotaUnavailable(),
+  gemini: geminiQuotaUnavailable(),
+})) {
+  assert.ok(feed.items.length > 0, `${name} unavailable feed must expose items`);
+  for (const item of feed.items) {
+    assert.equal(item.remainingLabel, "--", `${name} unavailable items must carry remainingLabel "--"`);
+  }
+}
+
+// 4. Cursor fail-closed 严格合规 local-only
+assert.equal(readCursorAccessToken(), null, "Cursor token extraction must fail closed to null");
+assert.equal(cursorStateDbPath().includes("state.vscdb"), true, "Cursor state db contract path must stay (legacy symbol)");
+assert.equal(cursorStateDbPath().includes("state.vscdb") && kimiSource.includes("GetCurrentPeriodUsage"), true, "GetCurrentPeriodUsage URL constant must stay in source");
+assert.ok(kimiSource.includes("function buildCursorQuotaFeed"), "buildCursorQuotaFeed must stay for contract tests");
+assert.ok(kimiSource.includes("function cursorQuotaUnavailable"), "cursorQuotaUnavailable must stay");
+assert.ok(/async function cachedCursorQuota\(\) \{\r?\n  return COMPLIANT_LOCAL_ONLY_FEEDS\.cursor\(\);/.test(kimiSource), "cachedCursorQuota must fail closed");
+assert.ok(/async function fetchCursorQuota\(token\) \{\r?\n  return COMPLIANT_LOCAL_ONLY_FEEDS\.cursor\(\);/.test(kimiSource), "fetchCursorQuota must fail closed");
+assert.ok(/function peekCursorQuota\(\) \{\r?\n  return COMPLIANT_LOCAL_ONLY_FEEDS\.cursor\(\);/.test(kimiSource), "peekCursorQuota must fail closed");
+assert.ok(kimiSource.includes("cachedCursorQuota()"), "backgroundTick must keep the cachedCursorQuota() job");
+
+const peekedCursor = peekCursorQuota();
+assert.equal(peekedCursor.status, "local-only");
+assert.equal(peekedCursor.reason, "compliant-local-only");
+assert.deepEqual(
+  Object.keys(peekedCursor).sort(),
+  ["detail", "items", "key", "label", "pct", "reason", "status", "valueLabel"],
+  "local-only feed must expose exactly the 8 contract fields",
+);
+assert.equal(peekedCursor.pct, null);
+assert.deepEqual(peekedCursor.items, []);
+assert.equal(peekedCursor.detail, "请在 Cursor 官方客户端或控制台查看剩余额度");
+assert.equal(peekedCursor.valueLabel, "今日暂无本地消耗");
+
+const cursorLocal = COMPLIANT_LOCAL_ONLY_FEEDS.cursor({ cursor: 12500 }, 50000);
+assert.equal(cursorLocal.status, "local-only");
+assert.equal(cursorLocal.valueLabel, "今日已用 1.3万 (25%)", "local usage must format with rounded percent");
+assert.equal(compliantLocalOnlyQuota("x", "X", "d").pct, null);
+assert.equal(formatLocalUsageLabel(0, 100), "今日暂无本地消耗");
+assert.equal(formatLocalUsageLabel(-5, 100), "今日暂无本地消耗");
+assert.equal(formatLocalUsageLabel(12500, 50000), "今日已用 1.3万 (25%)");
+assert.ok(
+  /COMPLIANT_LOCAL_ONLY_FEEDS\.cursor\(byTool, total\)/.test(kimiSource),
+  "quotaFeeds slot 2 must serve the compliant local-only cursor feed",
+);
+
+// 5. 状态 schema：geminiActiveFingerprint / geminiSnapshots 贯通 normalizeLoadedState 与 setState
+const normalized = normalizeLoadedState({ someLegacyField: 1 });
+assert.deepEqual(normalized.geminiSnapshots, {}, "normalizeLoadedState must default geminiSnapshots");
+assert.equal(normalized.geminiActiveFingerprint, "", "normalizeLoadedState must default geminiActiveFingerprint");
+const kept = normalizeLoadedState({
+  geminiActiveFingerprint: "agy-cli",
+  geminiSnapshots: { "agy-cli": { key: "gemini", status: "ok" } },
+});
+assert.equal(kept.geminiActiveFingerprint, "agy-cli");
+assert.equal(kept.geminiSnapshots["agy-cli"].key, "gemini");
+
+const geminiSnapshot = {
+  key: "gemini",
+  label: "Antigravity (agy)",
+  status: "ok",
+  value: 20,
+  total: 100,
+  valueLabel: "剩余 80%",
+  detail: "剩余 80%",
+  pct: 20,
+  items: [],
+  capturedAt: new Date().toISOString(),
+  lastSuccessfulAt: new Date().toISOString(),
+};
+setState({
+  glmActiveFingerprint: "",
+  cursorSnapshots: {},
+  grokSnapshots: {},
+  codexSnapshots: {},
+  kimiSnapshots: {},
+  geminiActiveFingerprint: "agy-cli",
+  geminiSnapshots: { "agy-cli": geminiSnapshot },
+});
+const stored = getState();
+assert.equal(stored.geminiActiveFingerprint, "agy-cli", "setState must retain geminiActiveFingerprint");
+assert.equal(stored.geminiSnapshots["agy-cli"].label, "Antigravity (agy)", "setState must retain geminiSnapshots");
+// 还原：清掉测试注入的 gemini 状态，避免影响其它套件对运行态的假设
+setState({
+  glmActiveFingerprint: "",
+  cursorSnapshots: {},
+  grokSnapshots: {},
+  codexSnapshots: {},
+  kimiSnapshots: {},
+  geminiActiveFingerprint: "",
+  geminiSnapshots: {},
+});
+
+// 6. quotaCacheTtl / withFetchDeadline / backgroundTick 源码契约
+assert.equal(quotaCacheTtl({ status: "ok", key: "gemini" }), 30 * 60 * 1000, "Gemini ok cache must relax to 30min");
+assert.equal(quotaCacheTtl({ status: "ok", key: "glm" }), 5 * 60 * 1000, "non-Gemini ok cache stays 5min");
+assert.equal(quotaCacheTtl({ status: "error", reason: "auth" }), 30 * 60 * 1000, "auth errors must back off 30min");
+assert.equal(quotaCacheTtl({ status: "error", reason: "not-connected" }), 30 * 60 * 1000, "not-connected must back off 30min");
+assert.equal(quotaCacheTtl({ status: "error", reason: "read" }), 30 * 1000, "network read errors stay 30s");
+assert.equal(feedFreshEnoughForCache({ status: "error", reason: "read" }), true, "error feeds skip freshness gate");
+assert.equal(feedFreshEnoughForCache({ status: "ok", capturedAt: new Date().toISOString() }), true, "fresh ok feed passes");
+assert.equal(
+  feedFreshEnoughForCache({ status: "ok", capturedAt: new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString() }),
+  false,
+  "ok feed older than 12h must never serve from cache",
+);
+
+assert.ok(withFetchDeadline instanceof Function, "withFetchDeadline must be exported");
+
+// backgroundTick：force 必须清 gemini 缓存时间戳，且调度 cachedGeminiQuota
+assert.ok(/if \(force\) \{[\s\S]*?geminiQuotaCache\.at = 0;/.test(kimiSource), "backgroundTick force must reset geminiQuotaCache.at");
+assert.ok(
+  kimiSource.includes("jobs.push(cachedGeminiQuota().catch(() => null));"),
+  "backgroundTick must schedule cachedGeminiQuota",
+);
+assert.ok(kimiSource.includes("state.geminiActiveFingerprint = fingerprint;"), "gemini ok feeds must update geminiActiveFingerprint");
+assert.ok(kimiSource.includes('persistProviderQuota("geminiSnapshots"'), "gemini ok feeds must persist via persistProviderQuota");
+assert.ok(kimiSource.includes("quotaCacheTtl(geminiQuotaCache.feed)"), "cachedGeminiQuota must honor quotaCacheTtl auth backoff");
+assert.ok(
+  !/async function fetchGeminiQuota[\s\S]{0,600}OPENCODEX/.test(kimiSource),
+  "Gemini runtime path must not read opencodex admin token/quota endpoints",
+);
+assert.ok(kimiSource.includes('AGY_QUOTA_FINGERPRINT = "agy-cli"'), "Gemini quota fingerprint must be agy-cli");
+assert.ok(kimiSource.includes('AGY_USAGE_ARGS = ["-p", "/usage", "--print-timeout", "20s", "--output-format", "text"]'), "official agy usage args must stay");
+
+// 7. popover.html / index.html UI 契约
+const popoverSource = fs.readFileSync(path.resolve(__dirname, "..", "popover.html"), "utf8");
+assert.ok(popoverSource.includes("items.slice(0, 4)"), "popover must render up to 4 quota rows (agy has 4 buckets)");
+assert.ok(popoverSource.includes("'local-only': '仅本地统计'"), "popover must label the local-only status");
+assert.ok(/feed\.status === 'local-only'/.test(popoverSource), "popover must render the compact local-only card");
+assert.ok(popoverSource.includes("[glm, gemini, cursor, grok, codex, kimi]"), "popover card order must be glm, gemini, cursor, grok, codex, kimi");
+assert.ok(
+  popoverSource.includes("(['not-connected', 'error', 'waiting'].includes(item.status) || (Number(item.pct) === 4 && item.status !== 'ok'))"),
+  "popover must guard remaining text against unavailable pct-4 rows",
+);
+const indexSource = fs.readFileSync(path.resolve(__dirname, "..", "index.html"), "utf8");
+assert.ok(
+  indexSource.includes("(['not-connected', 'error', 'waiting'].includes(item.status) || (Number(item.pct) === 4 && item.status !== 'ok'))"),
+  "index must guard remaining text against unavailable pct-4 rows",
+);
+
+// fetchGeminiQuota 在找不到 agy 二进制时必须干净降级（不抛异常、不真跑 CLI）。
+(async () => {
+  await awaitTest(withFetchDeadline);
+  await awaitGeminiDegrade();
+  console.log("quota providers ok");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+
+async function awaitTest(deadlineFn) {
+  try {
+    await deadlineFn(new Promise(() => {}), 40);
+    assert.fail("withFetchDeadline must reject on timeout");
+  } catch (error) {
+    assert.match(error.message, /quota fetch deadline exceeded \(40ms\)/, "deadline rejection must carry the ms budget");
+  }
+  const value = await deadlineFn(Promise.resolve("ok"), 1000);
+  assert.equal(value, "ok", "withFetchDeadline must pass through resolved promises");
+}
+
+async function awaitGeminiDegrade() {
+  const original = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+    OPENTOKEN_AGY_BIN: process.env.OPENTOKEN_AGY_BIN,
+  };
+  process.env.HOME = "/nonexistent-island-home";
+  process.env.USERPROFILE = "/nonexistent-island-home";
+  process.env.LOCALAPPDATA = "";
+  delete process.env.OPENTOKEN_AGY_BIN;
+  try {
+    assert.equal(findAgyBinary(), "", "no whitelisted agy binary must yield an empty resolve");
+    const feed = await fetchGeminiQuota();
+    assert.equal(feed.status, "error");
+    assert.equal(feed.reason, "not-connected", "missing agy binary must degrade to not-connected");
+    for (const item of feed.items) assert.equal(item.remainingLabel, "--");
+  } finally {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
