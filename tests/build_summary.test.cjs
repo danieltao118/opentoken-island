@@ -258,26 +258,39 @@ const {
       { model: "glm/glm-5.3-flash", total: 1000, normalized: 10, input: 900, output: 100, cost: 1, lastDate: today },
     ],
   };
+  const ulabJson = {
+    status: 0,
+    kpi: { total: 722979792 },
+    models: [
+      { name: "gemini-4-neon", total: 213211205, cost: 111.33 },
+      { name: "glm/glm-5.3-flash", total: 163538403, cost: 5.91 },
+    ],
+  };
   let fetchCount = 0;
-  const fakeRequest = async () => {
+  const fakeRequest = async (_method, reqUrl) => {
     fetchCount += 1;
-    return { ok: true, status: 200, json: profileJson, body: JSON.stringify(profileJson), headers: {}, error: "" };
+    const bodyJson = String(reqUrl || "").includes("u-lab") ? ulabJson : profileJson;
+    return { ok: true, status: 200, json: bodyJson, body: JSON.stringify(bodyJson), headers: {}, error: "" };
   };
   const fetched = await refreshScysProfileModels({ force: true, request: fakeRequest, timeoutMs: 1000 });
   assert.equal(fetched.userId, "35859");
   assert.equal(fetched.totalModelsCount, 1, "wrapper + provider-slash variants must normalize to one model row");
   assert.equal(fetched.models[0].key, "glm-5.3-flash");
   assert.equal(fetched.models[0].total, 37742140930);
+  assert.equal(fetched.todayTotal, 722979792, "u-lab range=today must supply exact today cross-device kpi total");
+  assert.equal(fetched.todayModels.length, 2);
+  assert.equal(fetched.todayModels[0].key, "gemini-4-neon");
+  assert.equal(fetched.todayModels[1].key, "glm-5.3-flash");
   const baselineAfterFetch = getState().profileModelBaseline;
   assert.equal(baselineAfterFetch.userId, "35859");
   assert.equal(baselineAfterFetch.date, today);
   assert.equal(baselineAfterFetch.fromRollover, false);
   assert.equal(baselineAfterFetch.totalsByModel["glm-5.3-flash"], 37742140930);
-  assert.equal(fetchCount, 1);
+  assert.equal(fetchCount, 2, "refreshScysProfileModels fetches profile + u-lab?range=today in parallel");
 
   // 6. TTL 缓存：未 force 时不再发请求。
   const cachedView = await refreshScysProfileModels({ request: fakeRequest, timeoutMs: 1000 });
-  assert.equal(fetchCount, 1, "TTL window must reuse the cached profile snapshot");
+  assert.equal(fetchCount, 2, "TTL window must reuse the cached profile snapshot");
   assert.equal(cachedView.updatedAt, fetched.updatedAt);
 
   // 7. summary 投影接线：buildSummary 必须暴露 profileModels 域且不含网络副作用。

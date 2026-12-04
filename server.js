@@ -51,6 +51,7 @@ const LEADERBOARD_CANDIDATE_TTL_MS = 5 * 60 * 1000;
 const LEADERBOARD_ENDPOINT = "https://scys.com/tokenrank/api/subapp/leaderboard?board=total&range=today&limit=500";
 // SCYS 跨设备模型构成：零认证公开端点，按 userId 聚合同账号全部电脑的 byModel 统计。
 const SCYS_PROFILE_ENDPOINT = "https://scys.com/tokenrank/api/subapp/profile";
+const SCYS_ULAB_ENDPOINT = "https://scys.com/tokenrank/api/subapp/u-lab";
 const PROFILE_MODELS_TTL_MS = 5 * 60 * 1000;
 const CITY_DISCOVERY_CONCURRENCY = 6;
 const OFFICIAL_STATE_PATH = path.join(HOME, ".opentoken", "state.json");
@@ -4944,7 +4945,7 @@ function normalizeScysProfileModels(byModelArray) {
   const grouped = new Map();
   for (const item of Array.isArray(byModelArray) ? byModelArray : []) {
     if (!plainObject(item)) continue;
-    const key = canonicalModelName(item.model);
+    const key = canonicalModelName(item.model ?? item.name);
     const lastDate = validProfileDate(item.lastDate);
     const entry = grouped.get(key) || {
       key,
@@ -5011,12 +5012,14 @@ async function refreshScysProfileModels({ force = false, request = requestText, 
   const accountKey = activeScysAccountKey();
   const generation = scysAccountGeneration;
   const url = `${SCYS_PROFILE_ENDPOINT}?userId=${encodeURIComponent(userId)}`;
+  const ulabUrl = `${SCYS_ULAB_ENDPOINT}?userId=${encodeURIComponent(userId)}&range=today`;
+  const reqHeaders = { accept: "application/json", "user-agent": "opentoken-island/0.1" };
   const tracked = (async () => {
     try {
-      const resp = await request("GET", url, "", {
-        accept: "application/json",
-        "user-agent": "opentoken-island/0.1",
-      }, timeoutMs);
+      const [resp, ulabResp] = await Promise.all([
+        request("GET", url, "", reqHeaders, timeoutMs),
+        Promise.resolve().then(() => request("GET", ulabUrl, "", reqHeaders, timeoutMs)).catch(() => null),
+      ]);
       // 写 state 前校验账号未切换（测试场景 state.userId 直接绑定且无 accountKey 时放行）。
       const accountStillCurrent = accountKey ? scysRequestIsCurrent(accountKey, generation) : !activeScysAccountKey();
       if (!accountStillCurrent) return null;
@@ -5030,6 +5033,12 @@ async function refreshScysProfileModels({ force = false, request = requestText, 
       }
       const today = localDateString();
       const models = normalizeScysProfileModels(resp.json.byModel);
+      const todayModels = ulabResp?.ok && plainObject(ulabResp.json) && Array.isArray(ulabResp.json.models)
+        ? normalizeScysProfileModels(ulabResp.json.models)
+        : [];
+      const todayTotal = ulabResp?.ok && plainObject(ulabResp.json) && plainObject(ulabResp.json.kpi)
+        ? clampProfileNumber(ulabResp.json.kpi.total)
+        : todayModels.reduce((sum, m) => sum + m.total, 0);
       updateProfileModelBaseline(userId, models, today);
       state.profileModels = {
         userId,
@@ -5039,6 +5048,8 @@ async function refreshScysProfileModels({ force = false, request = requestText, 
         totalModelsCount: models.length,
         totalsByModel: Object.fromEntries(models.map((m) => [m.key, m.total])),
         models,
+        todayTotal,
+        todayModels,
       };
       profileModelsCache.at = Date.now();
       profileModelsCache.userId = userId;
@@ -5106,14 +5117,35 @@ function profileModelsView(today = localDateString()) {
     pct: Math.max(4, Math.round((row.total / maxTotal) * 100)),
     source: "scys-profile",
   }));
+  const rawTodayModels = snapshot?.date === today && Array.isArray(snapshot?.todayModels) ? snapshot.todayModels : [];
+  const maxTodayTotal = Math.max(1, ...rawTodayModels.map((row) => Math.max(0, Number(row.total || 0))));
+  const todayModels = rawTodayModels.map((row) => {
+    const t = Math.max(0, Number(row.total || 0));
+    const c = Math.max(0, Number(row.cost || 0));
+    return {
+      key: String(row.key || "unknown"),
+      label: String(row.label || row.key || "unknown"),
+      total: t,
+      totalLabel: formatCount(t),
+      cost: c,
+      costLabel: `$${c.toFixed(2)}`,
+      pct: Math.max(4, Math.round((t / maxTodayTotal) * 100)),
+    };
+  });
+  const todayTotal = snapshot?.date === today
+    ? Math.max(0, Number(snapshot?.todayTotal || todayModels.reduce((s, r) => s + r.total, 0)))
+    : 0;
   return {
-    status: boundUserId ? (rows.length ? "ok" : "waiting") : "not-connected",
+    status: boundUserId ? (rows.length || todayModels.length ? "ok" : "waiting") : "not-connected",
     userId: boundUserId,
     updatedAt: String(snapshot?.updatedAt || ""),
     lastSync: String(snapshot?.lastSync || ""),
     date: String(snapshot?.date || ""),
     totalModelsCount: Number(snapshot?.totalModelsCount || rows.length),
     total: rows.reduce((sum, row) => sum + row.total, 0),
+    todayTotal,
+    todayTotalLabel: todayTotal > 0 ? formatCount(todayTotal) : "--",
+    todayModels,
     baselineDate: sameBaseline ? String(baseline?.date || "") : "",
     fromRollover: Boolean(sameBaseline && baseline?.fromRollover),
     models: rows,
