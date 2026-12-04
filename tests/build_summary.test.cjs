@@ -9,7 +9,18 @@
 const assert = require("assert");
 const path = require("path");
 
-const { accountKeyForUpstreamUrl, buildSummary, getState, setState, localDateString } = require(path.resolve(__dirname, "..", "server.js"));
+const {
+  accountKeyForUpstreamUrl,
+  buildSummary,
+  canonicalModelName,
+  getState,
+  normalizeScysProfileModels,
+  profileModelsView,
+  refreshScysProfileModels,
+  setState,
+  updateProfileModelBaseline,
+  localDateString,
+} = require(path.resolve(__dirname, "..", "server.js"));
 
 (async () => {
   const today = localDateString();
@@ -145,7 +156,153 @@ const { accountKeyForUpstreamUrl, buildSummary, getState, setState, localDateStr
   assert.equal(unmatched.overallUsage.metric, "raw");
   assert.equal(unmatched.usageScopeLabel, "实际 Token（本机）");
 
-  console.log(`build summary domains ok: local=${summary.actualTotal}，leaderboard=${summary.leaderboardTotal}`);
+  // ===== SCYS profile 跨设备模型构成 =====
+
+  // 1. canonicalModelName：OpenCodex 包装前缀 / provider 斜杠前缀 / 小写归一。
+  assert.equal(canonicalModelName("ocx-claude-glm--glm-5.3-flash"), "glm-5.3-flash");
+  assert.equal(canonicalModelName("ocx-claude-native--gpt-6.1-sol"), "gpt-6.1-sol");
+  assert.equal(canonicalModelName("glm/glm-5.3-flash"), "glm-5.3-flash");
+  assert.equal(canonicalModelName("GLM-5.3-FLASH"), "glm-5.3-flash");
+  assert.equal(canonicalModelName("  grok-4.7-build-fast  "), "grok-4.7-build-fast");
+  assert.equal(canonicalModelName(""), "unknown");
+  assert.equal(canonicalModelName(null), "unknown");
+
+  // 2. normalizeScysProfileModels：同模型聚合、负值钳零、按 total 降序、lastDate 取最大。
+  const grouped = normalizeScysProfileModels([
+    { model: "ocx-claude-glm--glm-5.3-flash", total: 100, normalized: 10, input: 80, output: 20, cost: 1.5, lastDate: "2026-12-03" },
+    { model: "glm/glm-5.3-flash", total: 50, normalized: 5, input: 40, output: 10, cost: -3, lastDate: "2026-12-04" },
+    { model: "grok-4.7-build-fast", total: 300, normalized: 30, input: 200, output: 100, cost: 2, lastDate: "bad-date" },
+  ]);
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].key, "grok-4.7-build-fast");
+  assert.equal(grouped[0].total, 300);
+  assert.equal(grouped[1].key, "glm-5.3-flash");
+  assert.equal(grouped[1].total, 150, "wrapper + provider-slash rows of the same model must merge");
+  assert.equal(grouped[1].normalized, 15);
+  assert.equal(grouped[1].cost, 1.5, "negative cost must clamp to zero");
+  assert.equal(grouped[1].lastDate, "2026-12-04", "lastDate must keep the max valid YYYY-MM-DD");
+
+  // 3. profileModelsView：投影 + 今日增量（baseline 同日才计 delta）。
+  setState({
+    upstreamUrl,
+    accountKey,
+    userId: "35859",
+    profileModels: {
+      userId: "35859",
+      date: today,
+      updatedAt: nowIso,
+      lastSync: nowIso,
+      totalModelsCount: 2,
+      totalsByModel: { "glm-5.3-flash": 1000, "grok-4.7-build-fast": 400 },
+      models: [
+        { key: "glm-5.3-flash", label: "glm-5.3-flash", total: 1000, normalized: 100, input: 800, output: 200, cost: 12.5, lastDate: today },
+        { key: "grok-4.7-build-fast", label: "grok-4.7-build-fast", total: 400, normalized: 40, input: 300, output: 100, cost: 3, lastDate: today },
+      ],
+    },
+    profileModelBaseline: {
+      userId: "35859",
+      date: today,
+      totalsByModel: { "glm-5.3-flash": 800, "grok-4.7-build-fast": 400 },
+      fromRollover: true,
+      capturedAt: nowIso,
+    },
+  });
+  const view = profileModelsView(today);
+  assert.equal(view.status, "ok");
+  assert.equal(view.totalModelsCount, 2);
+  assert.equal(view.total, 1400);
+  assert.equal(view.baselineDate, today);
+  assert.equal(view.fromRollover, true);
+  assert.equal(view.models[0].delta, 200, "today delta must be total minus same-day baseline");
+  assert.equal(view.models[0].deltaLabel, "今日 +200");
+  assert.equal(view.tools[0].scoreLabel, "1000");
+  assert.ok(view.tools[0].detail.includes("全部设备累计"), "profile rows must be labeled as all-device totals");
+
+  // 4. baseline 三分支：同日保留 / 跨日滚动 / 首次建档。
+  setState({ profileModels: null, profileModelBaseline: null });
+  const baselineState = getState();
+  const first = updateProfileModelBaseline("35859", [{ key: "glm-5.3-flash", total: 100 }], today);
+  assert.equal(first.fromRollover, false, "first sighting must create a fresh baseline");
+  assert.equal(first.totalsByModel["glm-5.3-flash"], 100);
+  const kept = updateProfileModelBaseline("35859", [{ key: "glm-5.3-flash", total: 999 }], today);
+  assert.equal(kept.totalsByModel["glm-5.3-flash"], 100, "same-day baseline must be immutable");
+  const tomorrow = "2026-12-05";
+  setState({
+    profileModels: {
+      userId: "35859",
+      date: today,
+      totalsByModel: { "glm-5.3-flash": 500, "grok-4.7-build-fast": 0 },
+      models: [],
+    },
+    profileModelBaseline: null,
+  });
+  const rolled = updateProfileModelBaseline("35859", [{ key: "glm-5.3-flash", total: 700 }], tomorrow);
+  assert.equal(rolled.fromRollover, true, "prior-day snapshot must roll over into the new-day baseline");
+  assert.equal(rolled.date, tomorrow);
+  assert.equal(rolled.totalsByModel["glm-5.3-flash"], 500, "rollover baseline must carry the prior-day totals, not the new fetch");
+
+  // 5. refreshScysProfileModels：注入 request桩，验证拉取→归一→baseline→profileModels 落盘全链。
+  setState({
+    upstreamUrl,
+    accountKey,
+    userId: "35859",
+    profileModels: null,
+    profileModelBaseline: null,
+  });
+  const profileJson = {
+    status: 0,
+    userId: 35859,
+    lastSync: nowIso,
+    byModel: [
+      { model: "ocx-claude-glm--glm-5.3-flash", total: 37742139930, normalized: 2081555290, input: 1991539038, output: 90016252, cost: 1413.5565, lastDate: today, proxied: true },
+      { model: "glm/glm-5.3-flash", total: 1000, normalized: 10, input: 900, output: 100, cost: 1, lastDate: today },
+    ],
+  };
+  let fetchCount = 0;
+  const fakeRequest = async () => {
+    fetchCount += 1;
+    return { ok: true, status: 200, json: profileJson, body: JSON.stringify(profileJson), headers: {}, error: "" };
+  };
+  const fetched = await refreshScysProfileModels({ force: true, request: fakeRequest, timeoutMs: 1000 });
+  assert.equal(fetched.userId, "35859");
+  assert.equal(fetched.totalModelsCount, 1, "wrapper + provider-slash variants must normalize to one model row");
+  assert.equal(fetched.models[0].key, "glm-5.3-flash");
+  assert.equal(fetched.models[0].total, 37742140930);
+  const baselineAfterFetch = getState().profileModelBaseline;
+  assert.equal(baselineAfterFetch.userId, "35859");
+  assert.equal(baselineAfterFetch.date, today);
+  assert.equal(baselineAfterFetch.fromRollover, false);
+  assert.equal(baselineAfterFetch.totalsByModel["glm-5.3-flash"], 37742140930);
+  assert.equal(fetchCount, 1);
+
+  // 6. TTL 缓存：未 force 时不再发请求。
+  const cachedView = await refreshScysProfileModels({ request: fakeRequest, timeoutMs: 1000 });
+  assert.equal(fetchCount, 1, "TTL window must reuse the cached profile snapshot");
+  assert.equal(cachedView.updatedAt, fetched.updatedAt);
+
+  // 7. summary 投影接线：buildSummary 必须暴露 profileModels 域且不含网络副作用。
+  const summaryWithProfile = await buildSummary();
+  assert.ok(summaryWithProfile.profileModels, "summary must expose the profileModels domain");
+  assert.equal(summaryWithProfile.profileModels.models[0].key, "glm-5.3-flash");
+  assert.equal(summaryWithProfile.profileModels.tools[0].score, 37742140930);
+  assert.ok(
+    summaryWithProfile.profileModels.status === "ok" || summaryWithProfile.profileModels.status === "waiting",
+    "profile view must have an explicit status",
+  );
+
+  // 8. 无绑定 userId → refresh 返回 null 且不发请求；view 降级 not-connected。
+  setState({ userId: "", leaderboard: null, profileModels: null, profileModelBaseline: null });
+  let unboundFetches = 0;
+  const unboundRequest = async () => {
+    unboundFetches += 1;
+    return { ok: true, status: 200, json: profileJson, body: "", headers: {}, error: "" };
+  };
+  assert.equal(await refreshScysProfileModels({ force: true, request: unboundRequest }), null, "no bound userId must skip the fetch entirely");
+  assert.equal(unboundFetches, 0);
+  assert.equal(profileModelsView(today).status, "not-connected");
+  assert.equal(profileModelsView(today).models.length, 0);
+
+  console.log(`build summary domains ok: local=${summary.actualTotal}，leaderboard=${summary.leaderboardTotal}，profileModels=${summaryWithProfile.profileModels.total}`);
 })().catch((err) => {
   console.error("build summary test FAILED:", err.message);
   process.exit(1);

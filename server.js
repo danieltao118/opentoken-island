@@ -49,6 +49,9 @@ const LEADERBOARD_SYNC_MAX_ATTEMPTS = 6;
 const LEADERBOARD_SYNC_RETRY_MS = [0, 1500, 3000, 6000, 10000, 15000];
 const LEADERBOARD_CANDIDATE_TTL_MS = 5 * 60 * 1000;
 const LEADERBOARD_ENDPOINT = "https://scys.com/tokenrank/api/subapp/leaderboard?board=total&range=today&limit=500";
+// SCYS 跨设备模型构成：零认证公开端点，按 userId 聚合同账号全部电脑的 byModel 统计。
+const SCYS_PROFILE_ENDPOINT = "https://scys.com/tokenrank/api/subapp/profile";
+const PROFILE_MODELS_TTL_MS = 5 * 60 * 1000;
 const CITY_DISCOVERY_CONCURRENCY = 6;
 const OFFICIAL_STATE_PATH = path.join(HOME, ".opentoken", "state.json");
 const OFFICIAL_LOCK_PATH = path.join(HOME, ".opentoken", "upload.lock");
@@ -109,6 +112,8 @@ let usageRefresh = { date: "", promise: null };
 let claudeCodeRefresh = { date: "", promise: null };
 let leaderboardAutoRefresh = { at: 0, promise: null };
 let leaderboardCandidateCache = { at: 0, accountKey: "", metadata: null, entries: [] };
+// profile 模型构成单飞缓存：TTL 内复用 state.profileModels，账号切换/测试换 state 时整体重置。
+let profileModelsCache = { at: 0, userId: "", promise: null };
 let scysAccountGeneration = 0;
 let serviceCache = { at: 0, status: { ok: false, text: "正在检查 OpenToken service", running: false } };
 let backgroundTimer = null;
@@ -194,6 +199,9 @@ function migrateLoadedState(input) {
   // Gemini 快照接线（agy-cli 单指纹）：加载旧 state 时补齐空壳，避免下游读 undefined。
   if (!next.geminiSnapshots || typeof next.geminiSnapshots !== "object") next.geminiSnapshots = {};
   if (typeof next.geminiActiveFingerprint !== "string") next.geminiActiveFingerprint = "";
+  // SCYS profile 跨设备模型构成：历史 state 可能带坏类型，非对象一律回 null。
+  if (!plainObject(next.profileModels)) next.profileModels = null;
+  if (!plainObject(next.profileModelBaseline)) next.profileModelBaseline = null;
   return next;
 }
 
@@ -329,6 +337,8 @@ function isolateAccountState(input, previousAccountKey, nextAccountKey) {
     delete next.leaderboardSync;
     delete next.myCity;
     delete next.cityLookupDate;
+    delete next.profileModels;
+    delete next.profileModelBaseline;
   }
   if (nextAccountKey) next.accountKey = nextAccountKey;
   else delete next.accountKey;
@@ -421,6 +431,7 @@ function ensureProxyConfig() {
     scysAccountGeneration += 1;
     leaderboardCandidateCache = { at: 0, accountKey: "", metadata: null, entries: [] };
     leaderboardAutoRefresh = { at: 0, promise: null };
+    profileModelsCache = { at: 0, userId: "", promise: null };
     logIslandEvent("isolated SCYS account state after webhook change", {
       previousAccountKey,
       nextAccountKey,
@@ -4606,6 +4617,7 @@ function leaderboardProjection(board, { accountConnected = false, boundUserId = 
     rankCaption: live ? "总榜" : unmatchedCaption,
     byTool,
     tools: leaderboardTools(byTool),
+    primaryModel: String(board?.own?.primaryModel || ""),
     previous: live ? board.previous || null : null,
     next: live ? board.next || null : null,
     gapToPrevious: live ? Math.max(0, Number(board?.gapToPrevious || 0)) : 0,
@@ -4693,6 +4705,7 @@ function leaderboardEntry(entry) {
     rank: Number(entry.rank || 0) || null,
     score: Math.max(0, Number(entry.score || 0)),
     byTool: normalizeToolMap(entry.byTool || {}),
+    primaryModel: String(entry.primaryModel || "").trim().slice(0, 160),
   };
 }
 
@@ -4906,6 +4919,208 @@ async function refreshLeaderboardCandidates({ force = false, timeoutMs = 8000 } 
   cacheLeaderboardCandidates(entries, normalizeLeaderboardMetadata(result.json), accountKey);
   return { ok: true, ...leaderboardCandidateView() };
 }
+
+// 模型名归一：去 OpenCodex 包装前缀（ocx-<alias>--<real>）与 provider 斜杠前缀，统一小写。
+function canonicalModelName(raw) {
+  let clean = String(raw || "").trim();
+  clean = clean.replace(/^ocx-[a-z0-9-]+--/i, "");
+  clean = clean.replace(/^(?:glm|xai|cursor|openai|anthropic|google|deepseek|kimi|moonshot)\//i, "");
+  clean = clean.trim().toLowerCase();
+  return clean || "unknown";
+}
+
+function validProfileDate(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")) ? String(value) : "";
+}
+
+function clampProfileNumber(value) {
+  const number = Number(value || 0);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+}
+
+// byModel 原始行 → 按 canonical key 聚合（跨设备同一模型可能以包装名/裸名重复出现），
+// 输出按 total 降序的 { key, label, total, normalized, input, output, cost, lastDate }。
+function normalizeScysProfileModels(byModelArray) {
+  const grouped = new Map();
+  for (const item of Array.isArray(byModelArray) ? byModelArray : []) {
+    if (!plainObject(item)) continue;
+    const key = canonicalModelName(item.model);
+    const lastDate = validProfileDate(item.lastDate);
+    const entry = grouped.get(key) || {
+      key,
+      label: key,
+      total: 0,
+      normalized: 0,
+      input: 0,
+      output: 0,
+      cost: 0,
+      lastDate: "",
+    };
+    entry.total += clampProfileNumber(item.total);
+    entry.normalized += clampProfileNumber(item.normalized);
+    entry.input += clampProfileNumber(item.input);
+    entry.output += clampProfileNumber(item.output);
+    entry.cost += clampProfileNumber(item.cost);
+    if (lastDate > entry.lastDate) entry.lastDate = lastDate;
+    grouped.set(key, entry);
+  }
+  return [...grouped.values()].sort((a, b) => b.total - a.total);
+}
+
+// 每日基线（纯函数，不碰网络）：
+// A) 同账号同日已有基线 → 原样保留（今日增量 = profile.total - baseline.total）；
+// B) 昨日快照存在 → 滚动为今日基线（fromRollover）；
+// C) 当天首次见该账号 → 以本次 totals 建基线。
+function updateProfileModelBaseline(userId, models, today) {
+  const totalsByModel = Object.fromEntries((models || []).map((m) => [m.key, m.total]));
+  const prevBaseline = plainObject(state.profileModelBaseline) ? state.profileModelBaseline : null;
+  const prevSnapshot = plainObject(state.profileModels) ? state.profileModels : null;
+  if (prevBaseline && String(prevBaseline.userId) === String(userId) && prevBaseline.date === today) return prevBaseline;
+  if (prevSnapshot && String(prevSnapshot.userId) === String(userId) && validProfileDate(prevSnapshot.date) && prevSnapshot.date < today && plainObject(prevSnapshot.totalsByModel)) {
+    state.profileModelBaseline = {
+      userId: String(userId),
+      date: today,
+      totalsByModel: prevSnapshot.totalsByModel,
+      fromRollover: true,
+      capturedAt: new Date().toISOString(),
+    };
+    return state.profileModelBaseline;
+  }
+  state.profileModelBaseline = {
+    userId: String(userId),
+    date: today,
+    totalsByModel,
+    fromRollover: false,
+    capturedAt: new Date().toISOString(),
+  };
+  return state.profileModelBaseline;
+}
+
+// 拉取 SCYS profile byModel（跨设备聚合），带 TTL + 并发单飞 + 账号代守卫。
+// 失败只记事件并返回 null，绝不阻塞 summary 投影。
+async function refreshScysProfileModels({ force = false, request = requestText, timeoutMs = 10000 } = {}) {
+  const userId = String(state.userId || state.leaderboard?.own?.userId || "").trim();
+  if (!userId) return null;
+  if (
+    !force
+    && state.profileModels?.userId === userId
+    && Date.now() - profileModelsCache.at < PROFILE_MODELS_TTL_MS
+  ) return state.profileModels;
+  if (profileModelsCache.promise && profileModelsCache.userId === userId) return profileModelsCache.promise;
+
+  const accountKey = activeScysAccountKey();
+  const generation = scysAccountGeneration;
+  const url = `${SCYS_PROFILE_ENDPOINT}?userId=${encodeURIComponent(userId)}`;
+  const tracked = (async () => {
+    try {
+      const resp = await request("GET", url, "", {
+        accept: "application/json",
+        "user-agent": "opentoken-island/0.1",
+      }, timeoutMs);
+      // 写 state 前校验账号未切换（测试场景 state.userId 直接绑定且无 accountKey 时放行）。
+      const accountStillCurrent = accountKey ? scysRequestIsCurrent(accountKey, generation) : !activeScysAccountKey();
+      if (!accountStillCurrent) return null;
+      if (!(resp.ok && plainObject(resp.json) && Array.isArray(resp.json.byModel))) {
+        logIslandEvent("scys profile models refresh failed", {
+          userId,
+          status: resp.status || 0,
+          error: String(resp.error || "").slice(0, 160),
+        });
+        return null;
+      }
+      const today = localDateString();
+      const models = normalizeScysProfileModels(resp.json.byModel);
+      updateProfileModelBaseline(userId, models, today);
+      state.profileModels = {
+        userId,
+        date: today,
+        updatedAt: new Date().toISOString(),
+        lastSync: String(resp.json.lastSync || ""),
+        totalModelsCount: models.length,
+        totalsByModel: Object.fromEntries(models.map((m) => [m.key, m.total])),
+        models,
+      };
+      profileModelsCache.at = Date.now();
+      profileModelsCache.userId = userId;
+      saveState();
+      return state.profileModels;
+    } catch (error) {
+      logIslandEvent("scys profile models refresh failed", {
+        userId,
+        error: String(error && error.message || "").slice(0, 160),
+      });
+      return null;
+    } finally {
+      if (profileModelsCache.promise === tracked) profileModelsCache.promise = null;
+    }
+  })();
+  profileModelsCache.userId = userId;
+  profileModelsCache.promise = tracked;
+  return tracked;
+}
+
+// summary 只读投影：把 profile 跨设备模型构成转成 UI 可渲染行 + 今日增量，不做网络 IO。
+function profileModelsView(today = localDateString()) {
+  const snapshot = plainObject(state.profileModels) ? state.profileModels : null;
+  const baseline = plainObject(state.profileModelBaseline) ? state.profileModelBaseline : null;
+  const boundUserId = String(state.userId || state.leaderboard?.own?.userId || "").trim();
+  const models = Array.isArray(snapshot?.models) ? snapshot.models : [];
+  const baselineTotals = plainObject(baseline?.totalsByModel) ? baseline.totalsByModel : {};
+  const sameBaseline = Boolean(
+    baseline
+    && snapshot
+    && String(baseline.userId) === String(snapshot.userId)
+    && baseline.date === snapshot.date,
+  );
+  const rows = models.map((model) => {
+    const total = Math.max(0, Number(model.total || 0));
+    const baselineTotal = Math.max(0, Number(baselineTotals[model.key] || 0));
+    const delta = sameBaseline ? Math.max(0, total - baselineTotal) : 0;
+    return {
+      key: String(model.key || "unknown"),
+      label: String(model.label || model.key || "unknown"),
+      total,
+      totalLabel: formatCount(total),
+      normalized: Math.max(0, Number(model.normalized || 0)),
+      input: Math.max(0, Number(model.input || 0)),
+      output: Math.max(0, Number(model.output || 0)),
+      cost: Math.max(0, Number(model.cost || 0)),
+      costLabel: `$${Number(model.cost || 0).toFixed(2)}`,
+      lastDate: String(model.lastDate || ""),
+      delta,
+      deltaLabel: delta > 0 ? `今日 +${formatCount(delta)}` : "",
+    };
+  });
+  const maxTotal = Math.max(1, ...rows.map((row) => row.total));
+  const tools = rows.map((row) => ({
+    name: row.key,
+    label: row.label,
+    score: row.total,
+    scoreLabel: row.totalLabel,
+    value: row.total,
+    valueLabel: row.totalLabel,
+    deltaLabel: row.deltaLabel,
+    detail: row.deltaLabel
+      ? `全部设备累计 ${row.totalLabel} · ${row.deltaLabel}`
+      : `全部设备累计 ${row.totalLabel}`,
+    pct: Math.max(4, Math.round((row.total / maxTotal) * 100)),
+    source: "scys-profile",
+  }));
+  return {
+    status: boundUserId ? (rows.length ? "ok" : "waiting") : "not-connected",
+    userId: boundUserId,
+    updatedAt: String(snapshot?.updatedAt || ""),
+    lastSync: String(snapshot?.lastSync || ""),
+    date: String(snapshot?.date || ""),
+    totalModelsCount: Number(snapshot?.totalModelsCount || rows.length),
+    total: rows.reduce((sum, row) => sum + row.total, 0),
+    baselineDate: sameBaseline ? String(baseline?.date || "") : "",
+    fromRollover: Boolean(sameBaseline && baseline?.fromRollover),
+    models: rows,
+    tools,
+  };
+}
+
 
 function leaderboardOlderThanLastUpload(board) {
   const boardAt = Date.parse(board?.updatedAt || "");
@@ -5939,6 +6154,7 @@ async function buildSummary() {
     rank, previous, next, gap, lead, sync, leaderboardTotal, city: leaderboard.city,
     localTotal: actualTotal, localTotalLabel: overallUsage.totalLabel,
   });
+  const profileModels = profileModelsView(today);
   const rankProgressPct = previous?.score
     ? Math.max(4, Math.min(100, Math.round((leaderboardTotal / Number(previous.score || 1)) * 100)))
     : rank === 1
@@ -5997,6 +6213,7 @@ async function buildSummary() {
     nextRankGap: gap,
     rankProgressPct,
     rankFacts,
+    profileModels,
     tools,
     quotaFeeds: quotas,
     usageTrends: trends,
@@ -6448,6 +6665,7 @@ async function backgroundTick({ force = false } = {}) {
   jobs.push(cachedCodexQuota().catch(() => null));
   jobs.push(cachedKimiQuota().catch(() => null));
   jobs.push(cachedGeminiQuota().catch(() => null));
+  jobs.push(refreshScysProfileModels().catch(() => null));
   jobs.push(refreshServiceStatusInBackground().catch(() => null));
   const board = currentLeaderboardSnapshot(today);
   const uploadSummary = currentUploadSummary(today);
@@ -6616,6 +6834,13 @@ module.exports = {
   validateScysUpstreamUrl,
   liveLeaderboardMatch,
   leaderboardProjection,
+  canonicalModelName,
+  normalizeScysProfileModels,
+  updateProfileModelBaseline,
+  refreshScysProfileModels,
+  profileModelsView,
+  SCYS_PROFILE_ENDPOINT,
+  PROFILE_MODELS_TTL_MS,
   leaderboardSnapshotStale,
   needsLeaderboardAutoRefresh,
   scheduleLeaderboardSync,
@@ -6644,6 +6869,7 @@ module.exports = {
     proxyRuntime = { upstreamUrl: String(next?.upstreamUrl || ""), localWebhookUrl: "", proxied: false };
     leaderboardCandidateCache = { at: 0, accountKey: "", metadata: null, entries: [] };
     leaderboardAutoRefresh = { at: 0, promise: null };
+    profileModelsCache = { at: 0, userId: "", promise: null };
     scysAccountGeneration += 1;
     const fingerprint = String(next?.glmActiveFingerprint || "");
     const snapshot = fingerprint ? next?.glmSnapshots?.[fingerprint] : null;

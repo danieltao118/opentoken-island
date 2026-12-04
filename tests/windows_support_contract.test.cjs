@@ -224,7 +224,7 @@ assert.ok(
     && popoverHtml.indexOf('id="leaderboardToolList"') < popoverHtml.indexOf('id="quotaList"'),
   "Panel sections should prioritize local usage and GLM trend before leaderboard details and quota",
 );
-assert.match(popoverHtml, /同账号多电脑 · 榜单分/, "Leaderboard tools must be visibly labeled as multi-computer SCYS score data");
+assert.match(popoverHtml, /同账号全部电脑 · 按 tokenrank profile/, "The all-device model section must be visibly labeled as cross-device SCYS profile data");
 assert.match(popoverHtml, /tool\.detail/, "Tool rows should expose the raw leaderboard score as secondary detail");
 assert.match(popoverHtml, /id="usageTrend"/, "Panel bottom should show useful usage trend data");
 assert.match(popoverHtml, /function renderUsageTrend/, "Panel should render GLM usage trend bars");
@@ -479,6 +479,33 @@ assert.match(serverJs, /scysAccountGeneration/, "In-flight leaderboard work must
 assert.match(serverJs, /if \(leaderboardAutoRefresh\.promise === tracked\)/, "An old leaderboard promise must not clear a newer account's single-flight request");
 assert.match(serverJs, /cityDirectory:[\s\S]*members:/, "SCYS cities.count must be exposed only as participant count");
 assert.match(serverJs, /leaderboardTotalLabel: leaderboard.scoreLabel \|\| "--"/, "Hero board score may come from a city row when the public window misses");
+// ===== SCYS tokenrank profile 跨设备模型构成（12-04） =====
+assert.match(serverJs, /SCYS_PROFILE_ENDPOINT = "https:\/\/scys\.com\/tokenrank\/api\/subapp\/profile"/, "Cross-device model stats must be pinned to the public zero-auth profile endpoint");
+assert.match(serverJs, /PROFILE_MODELS_TTL_MS = 5 \* 60 \* 1000/, "Profile model refreshes must respect a five-minute TTL");
+assert.match(serverJs, /function canonicalModelName/, "Model names must strip OpenCodex wrapper and provider slash prefixes before grouping");
+assert.match(serverJs, /\^ocx-\[a-z0-9-\]\+--\/i/, "OpenCodex wrapper prefix must be stripped (ocx-<alias>--<real>)");
+assert.match(serverJs, /function normalizeScysProfileModels/, "Profile byModel rows must be grouped by canonical model and sorted by total");
+assert.match(serverJs, /function updateProfileModelBaseline/, "Daily per-model baselines must be deterministic for today-delta math");
+assert.match(serverJs, /function refreshScysProfileModels/, "Profile fetching must be a single-flight guarded background refresh");
+assert.match(serverJs, /scysRequestIsCurrent\(accountKey, generation\)/, "In-flight profile writes must be guarded by account and generation");
+assert.match(serverJs, /function profileModelsView/, "Summary must project cached profile models through a pure read-only view");
+assert.match(serverJs, /profileModelsCache = \{ at: 0, userId: "", promise: null \}/, "Profile cache must reset on account switch and setState");
+assert.match(serverJs, /jobs\.push\(refreshScysProfileModels\(\)/, "Background ticks must refresh profile models outside summary reads");
+assert.match(serverJs, /primaryModel: String\(entry\.primaryModel \|\| ""\)\.trim\(\)\.slice\(0, 160\)/, "Leaderboard entries must keep each row's primary model");
+assert.match(serverJs, /primaryModel: String\(board\?\.own\?\.primaryModel \|\| ""\)/, "Leaderboard projection must surface the own-row primary model");
+assert.match(serverJs, /if \(!plainObject\(next\.profileModels\)\) next\.profileModels = null;/, "State migration must default profileModels to null on bad types");
+assert.match(serverJs, /if \(!plainObject\(next\.profileModelBaseline\)\) next\.profileModelBaseline = null;/, "State migration must default profileModelBaseline to null on bad types");
+assert.doesNotMatch(serverJs.match(/async function buildSummary[\s\S]*?\n\}/)?.[0] || "", /refreshScysProfileModels/, "Summary must only project cached profile data and never fetch on the read path");
+assert.match(serverJs, /fromRollover: true/, "Rollover baselines must record their origin for auditability");
+assert.match(popoverHtml, /全设备模型构成/, "Panel must present the section as all-device model composition");
+assert.match(popoverHtml, /function renderModelRows/, "Panel must render profile model rows with a dedicated renderer");
+assert.match(popoverHtml, /renderModelRows\(leaderboard\.tools \|\| data\.leaderboardTools, profileModels/, "Profile rows must win over legacy leaderboard tool rows");
+assert.match(popoverHtml, /const profileModels = data\.profileModels \|\| null/, "render(data) must bind profileModels from data payload");
+assert.match(popoverHtml, /data-model-mode="today"/, "All-device model panel must offer today-active vs all-time top switching");
+assert.match(popoverHtml, /绑定榜单账号后展示全部电脑的模型消耗/, "Unbound accounts must see an actionable empty state");
+assert.match(indexHtml, /SCYS 全设备模型构成/, "Browser dashboard must label the all-device model section");
+assert.match(indexHtml, /function renderModelTools/, "Browser dashboard must render profile model rows");
+assert.match(indexHtml, /renderModelTools\(data\.leaderboard\.tools \|\| data\.leaderboardTools, data\.profileModels\)/, "Browser dashboard must pass the profile payload to the model renderer");
   assert.doesNotMatch(serverJs.match(/async function buildSummary[\s\S]*?\n\}/)?.[0] || "", /mergeKnownToolUsage/, "Summary must never merge leaderboard score into local actual Token");
   assert.match(serverJs, /usageScope: "local"/, "Actual Token scope must stay local even when a leaderboard row exists");
   assert.match(popoverHtml, /id="totalCaption"/, "Popover should identify the scope of the visible Token total");

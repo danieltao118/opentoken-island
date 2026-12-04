@@ -344,13 +344,13 @@
           <div id="quotaList" class="list"><div class="empty">等待真实额度数据...</div></div>
         </section>
         <section id="rankFacts" class="facts"></section>
-        <section class="tools">
+        <section class="tools" style="display:none">
           <h2>本机工具实际 Token</h2>
           <div id="toolList" class="list"><div class="empty">等待真实使用量...</div></div>
         </section>
         <section class="tools">
-          <h2>SCYS 榜单工具构成（同账号多电脑）</h2>
-          <div id="leaderboardToolList" class="list"><div class="empty">等待榜单工具数据...</div></div>
+          <h2>SCYS 全设备模型构成（同账号全部电脑 · tokenrank profile）</h2>
+          <div id="leaderboardToolList" class="list"><div class="empty">等待模型构成数据...</div></div>
         </section>
         <section class="trend">
           <h2>GLM 消耗趋势</h2>
@@ -427,6 +427,23 @@
       ).join('');
     }
 
+    // SCYS tokenrank profile 跨设备模型构成：profileModels.tools 优先，回退榜单工具行。
+    function renderModelTools(fallbackTools, profileModels) {
+      const profile = profileModels || {};
+      const rows = Array.isArray(profile.tools) && profile.tools.length ? profile.tools : (Array.isArray(fallbackTools) ? fallbackTools : []);
+      if (!rows.length) {
+        $('#leaderboardToolList').innerHTML = '<div class="empty">暂未返回模型构成</div>';
+        return;
+      }
+      const fromProfile = Array.isArray(profile.tools) && profile.tools.length;
+      $('#leaderboardToolList').innerHTML = rows.map((model) => {
+        const detail = fromProfile
+          ? (model.detail || '') + (model.deltaLabel ? ' · ' + model.deltaLabel : '')
+          : (model.detail || '');
+        return '<div class="tool" title="' + esc(detail) + '"><strong>' + esc(model.label) + '</strong><div class="bar"><i style="width:' + Math.max(4, Math.min(100, Number(model.pct) || 0)) + '%"></i></div><span>' + esc(model.scoreLabel || model.valueLabel || '--') + '</span></div>';
+      }).join('');
+    }
+
     function renderBars(period) {
       const bars = Array.isArray(period && period.bars) ? period.bars : [];
       if (!bars.length) return '<div class="empty">暂无数据</div>';
@@ -484,7 +501,7 @@
       renderRankFacts(data.rankFacts);
       renderQuota(data.quotaFeeds);
       renderTools('#toolList', overall.tools || data.tools, false);
-      renderTools('#leaderboardToolList', leaderboard.tools || data.leaderboardTools, true);
+      renderModelTools(data.leaderboard.tools || data.leaderboardTools, data.profileModels);
       renderTrend(data.glm && data.glm.trends ? { glm: data.glm.trends } : data.usageTrends);
       icons();
     }
