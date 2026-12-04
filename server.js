@@ -1176,11 +1176,12 @@ function uploadRejected(reason) {
   throw new Error(`Upload payload rejected: ${reason}`);
 }
 
-// 有界结构透传：键名安全、值限有界原始值/原始值数组/最多四层同规则嵌套对象，字符串过敏感正则。
+// 有界结构透传：键名安全、值限有界原始值/原始值数组/最多五层同规则嵌套对象，字符串过敏感正则。
 // 用于 CLI 新增的 register 信封字段与 plan_snapshot/inventory 等元数据——CLI 是可信源头、信封带
 // sig 且按原始字节转发，这里只做结构闸门（防夹带敏感内容/超大载荷），不做语义改写。
-// CLI 0.3.64 的 inventory.tools 元素带 cloud_sync 等嵌套对象，深度上限 2 → 4（2026-11-16）。
-const BOUNDED_GATE_MAX_DEPTH = 4;
+// CLI 0.3.64 的 inventory.tools 元素带 cloud_sync 等嵌套对象，深度上限 2 → 4（2026-11-16）；
+// 0.3.64+ client_health payload 出现 unknown_models.tools[0] 等更深层实测结构，4 → 5（2026-12-04，对齐 mac 7916289）。
+const BOUNDED_GATE_MAX_DEPTH = 5;
 function boundedGateValue(value, field, depth = 0) {
   if (typeof value === "number") {
     if (!Number.isFinite(value)) uploadRejected(`${field} must be finite`);
@@ -1899,6 +1900,11 @@ const CURSOR_API_BASE = "https://api2.cursor.sh";
 const CURSOR_ACCESS_TOKEN_KEY = "cursorAuth/accessToken";
 const GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const GROK_SETTINGS_URL = "https://cli-chat-proxy.grok.com/v1/settings";
+// x.ai OIDC：6h access token 静默续期（refresh_token grant）。well-known 探测 token endpoint，
+// 失败落固定 fallback；临近过期 60s 内即触发续期，避免边界内请求带着将死票据出门。
+const GROK_OIDC_WELL_KNOWN = "https://auth.x.ai/.well-known/openid-configuration";
+const GROK_OIDC_TOKEN_FALLBACK = "https://auth.x.ai/oauth2/token";
+const GROK_OIDC_REFRESH_SKEW_MS = 60 * 1000;
 const CURSOR_QUOTA_COPY = {
   "not-connected": { valueLabel: "未登录", detail: "本机未找到 Cursor 登录态" },
   auth: { valueLabel: "登录失效", detail: "请在 Cursor 中重新登录" },
@@ -1997,6 +2003,21 @@ function geminiQuotaUnavailable(reason = "waiting") {
     { key: "gemini-5h", label: "5小时额度" },
     { key: "gemini-weekly", label: "周额度" },
   ], reason);
+}
+
+// agy 登录过期时保留 12h 新鲜窗内的最近成功快照（标 stale + reason:"auth"），
+// quotaCacheTtl 仍按 auth 退避 30min；快照超龄或缺失则如实降级为不可用文案。
+function geminiQuotaFromLastGood(lastGood, reason = "auth") {
+  if (!lastGood || !zaiSnapshotFreshEnough(lastGood)) return geminiQuotaUnavailable(reason);
+  const staleAt = new Date().toISOString();
+  return {
+    ...lastGood,
+    status: "stale",
+    reason,
+    staleAt,
+    lastAttemptAt: staleAt,
+    detail: `${lastGood.detail || "最近成功数据"} · agy 登录已过期，显示最近数据`,
+  };
 }
 
 // 严格合规封堵（无条件生效）：禁止访问 Cursor 非公开远程额度端点、SQLite token 提取与 UA 伪装。
@@ -2249,8 +2270,13 @@ function selectGrokCliAuth(authJson, now = Date.now()) {
     || entries[0];
   const record = preferred[1];
   const expiresAt = Date.parse(record.expires_at || "");
+  // refreshToken/clientId 仅驻内存供 OIDC 静默续期；绝不出现在返回对象上以 refresh_token/email 字段名外泄。
   return {
     bearer: String(record.key),
+    refreshToken: String(record.refresh_token || ""),
+    clientId: String(record.oidc_client_id || String(preferred[0]).split("::")[1] || "").trim(),
+    issuer: String(record.oidc_issuer || "https://auth.x.ai"),
+    entryKey: preferred[0],
     expired: Number.isFinite(expiresAt) ? expiresAt <= now : false,
     expiresAt: Number.isFinite(expiresAt) ? new Date(expiresAt).toISOString() : "",
     fingerprint: crypto.createHash("sha256").update(String(record.user_id || record.team_id || preferred[0])).digest("hex").slice(0, 16),
@@ -3388,6 +3414,128 @@ function loadGrokCliAuth(now = Date.now()) {
   }
 }
 
+// 原子落盘优先（renameSync）；Windows 上目标被占用时 rename 会抛，退化为直接覆写。
+function persistGrokCliAuth(authJson) {
+  const authPath = grokAuthPath();
+  const tmpPath = `${authPath}.tmp`;
+  const content = `${JSON.stringify(authJson, null, 2)}\n`;
+  try {
+    fs.writeFileSync(tmpPath, content, { mode: 0o600 });
+    fs.renameSync(tmpPath, authPath);
+  } catch {
+    try {
+      fs.writeFileSync(authPath, content, { mode: 0o600 });
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  try {
+    fs.chmodSync(authPath, 0o600);
+  } catch {
+    // ignore
+  }
+}
+
+async function resolveGrokOidcTokenEndpoint() {
+  const resp = await requestTextWithRetry("GET", GROK_OIDC_WELL_KNOWN, "", { accept: "application/json" }, 8000, 1);
+  const endpoint = String(resp?.json?.token_endpoint || "").trim();
+  return endpoint || GROK_OIDC_TOKEN_FALLBACK;
+}
+
+// refresh_token 轮换型 OIDC：并发刷新会互相作废对方的 refresh_token，必须单飞共享同一个 in-flight promise。
+let grokOidcRefreshPromise = null;
+async function refreshGrokOidcAccessToken() {
+  if (grokOidcRefreshPromise) return grokOidcRefreshPromise;
+  grokOidcRefreshPromise = (async () => {
+    let authJson;
+    try {
+      authJson = JSON.parse(fs.readFileSync(grokAuthPath(), "utf8"));
+    } catch {
+      return null;
+    }
+    const current = selectGrokCliAuth(authJson);
+    if (!current?.refreshToken || !current.clientId || !current.entryKey) return null;
+    let tokenUrl;
+    try {
+      tokenUrl = await resolveGrokOidcTokenEndpoint();
+    } catch {
+      tokenUrl = GROK_OIDC_TOKEN_FALLBACK;
+    }
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: current.refreshToken,
+      client_id: current.clientId,
+    }).toString();
+    const resp = await requestTextWithRetry(
+      "POST",
+      tokenUrl,
+      body,
+      {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+        "user-agent": "opentoken-island/0.1",
+      },
+      15000,
+      2,
+    );
+    const access = String(resp?.json?.access_token || "").trim();
+    const expiresIn = Number(resp?.json?.expires_in);
+    if (!resp?.ok || !access) {
+      logIslandEvent("grok oidc refresh failed", { status: Number(resp?.status || 0) });
+      return null;
+    }
+    const previous = plainObject(authJson[current.entryKey]) ? authJson[current.entryKey] : {};
+    const nextRefresh = String(resp.json.refresh_token || current.refreshToken);
+    const ttlSec = Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 21600;
+    const expiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
+    authJson[current.entryKey] = {
+      ...previous,
+      key: access,
+      refresh_token: nextRefresh,
+      expires_at: expiresAt,
+    };
+    persistGrokCliAuth(authJson);
+    // 只记过期时间戳，绝不记 token / email。
+    logIslandEvent("grok oidc refresh ok", { expiresAt });
+    return selectGrokCliAuth(authJson);
+  })();
+  try {
+    return await grokOidcRefreshPromise;
+  } finally {
+    grokOidcRefreshPromise = null;
+  }
+}
+
+// 6h access token 临近过期（<60s skew）即静默续期；续期失败回旧 auth，调用方按 expired 走 auth 退避。
+async function ensureGrokCliAuth(now = Date.now()) {
+  const auth = loadGrokCliAuth(now);
+  if (!auth) return null;
+  const expiresAt = Date.parse(auth.expiresAt || "");
+  const expiringSoon = Number.isFinite(expiresAt) && expiresAt - now < GROK_OIDC_REFRESH_SKEW_MS;
+  if (!auth.expired && !expiringSoon) return auth;
+  const refreshed = await refreshGrokOidcAccessToken();
+  return refreshed || loadGrokCliAuth(Date.now());
+}
+
+// Grok 登录过期时保留 12h 新鲜窗内的最近成功快照（标 stale + reason:"auth"），
+// quotaCacheTtl 仍按 auth 退避 30min；快照超龄或缺失则如实降级为不可用文案。
+function grokQuotaFromLastGood(lastGood, reason = "auth") {
+  if (!lastGood || !zaiSnapshotFreshEnough(lastGood)) return grokQuotaUnavailable(reason);
+  const staleAt = new Date().toISOString();
+  return {
+    ...lastGood,
+    status: "stale",
+    reason,
+    staleAt,
+    lastAttemptAt: staleAt,
+    detail: `${lastGood.detail || "最近成功数据"} · 登录已过期，显示最近数据`,
+  };
+}
+
 function loadCodexCliAuth() {
   try {
     return selectCodexCliAuth(JSON.parse(fs.readFileSync(codexAuthPath(), "utf8")));
@@ -3656,7 +3804,7 @@ async function cachedCursorQuota() {
 }
 
 async function cachedGrokQuota() {
-  const auth = loadGrokCliAuth();
+  const auth = await ensureGrokCliAuth();
   if (!auth) {
     const feed = grokQuotaUnavailable("not-connected");
     grokRuntime = { fingerprint: "not-connected", source: "missing" };
@@ -3665,8 +3813,9 @@ async function cachedGrokQuota() {
   }
   grokRuntime = { fingerprint: auth.fingerprint, source: "grok-cli" };
   if (auth.expired) {
+    // 静默续期后仍过期：12h 新鲜窗内直出最近快照并按 auth 退避 30min，不再无谓重试。
     const lastGood = grokLastGoodByAccount.get(auth.fingerprint) || state.grokSnapshots?.[auth.fingerprint];
-    const feed = retainLastGoodProviderQuota(grokQuotaUnavailable("auth"), lastGood);
+    const feed = grokQuotaFromLastGood(lastGood, "auth");
     grokQuotaCache = { at: Date.now(), fingerprint: auth.fingerprint, feed };
     return feed;
   }
@@ -4022,17 +4171,28 @@ function parseAgyUsageOutput(stdout) {
   };
 }
 
+// agy CLI 登录态过期的特征输出：显式 "Authentication required" 或被导向 Google OAuth 授权页。
+// 二进制存在但票据过期 ≠ 未安装——not-connected 严格保留给「找不到 agy 二进制」。
+function isAgyAuthRequiredError(result) {
+  const text = `${result?.stderr || ""}\n${result?.stdout || ""}\n${result?.message || ""}`;
+  return /Authentication required|accounts\.google\.com\/o\/oauth2\/auth/i.test(text);
+}
+
 async function fetchGeminiQuota() {
   const agyBin = findAgyBinary();
   if (!agyBin) return geminiQuotaUnavailable("not-connected");
   const result = await run(agyBin, AGY_USAGE_ARGS, 25000);
   if (!result.ok) {
+    // 票据过期归 auth（quotaCacheTtl 已按 auth 30min 退避，backgroundTick force 清缓存时间戳
+    // 即手动刷新立即重试——不需要额外 12h 硬锁）；超时/网络类归 read（30s 后重试）。
+    const authRequired = isAgyAuthRequiredError(result);
     logIslandEvent("agy quota refresh failed", {
       code: Number(result.code || 0),
       timedOut: Boolean(result.timedOut),
+      reason: authRequired ? "auth" : "read",
       error: String(result.stderr || result.message || "agy usage failed").trim().slice(0, 120),
     });
-    return geminiQuotaUnavailable("read");
+    return geminiQuotaUnavailable(authRequired ? "auth" : "read");
   }
   const feed = parseAgyUsageOutput(result.stdout);
   if (!feed) {
@@ -4067,7 +4227,11 @@ async function refreshGeminiQuota() {
       persistProviderQuota("geminiSnapshots", geminiLastGoodByAccount, fingerprint, fresh);
     } else if (fresh.reason !== "not-connected") {
       const lastGood = geminiLastGoodByAccount.get(fingerprint) || state.geminiSnapshots?.[fingerprint];
-      fresh = retainLastGoodProviderQuota(fresh, lastGood, lastAttemptAt);
+      // auth（agy 登录过期）走专属保留：12h 新鲜窗内标 stale 直出且保留 auth 退避；
+      // read/waiting 等其余失败沿用通用保留（auth/not-connected 本就不回退，见 retainLastGoodProviderQuota）。
+      fresh = fresh.reason === "auth"
+        ? geminiQuotaFromLastGood(lastGood, "auth")
+        : retainLastGoodProviderQuota(fresh, lastGood, lastAttemptAt);
     }
     geminiQuotaCache = { at: Date.now(), fingerprint, feed: fresh };
     return fresh;
@@ -6442,6 +6606,11 @@ module.exports = {
   scysLocalByTool,
   selectCodexCliAuth,
   selectGrokCliAuth,
+  isAgyAuthRequiredError,
+  geminiQuotaFromLastGood,
+  ensureGrokCliAuth,
+  refreshGrokOidcAccessToken,
+  grokQuotaFromLastGood,
   selectOwnEntry,
   selectZaiQuotaSnapshot,
   validateScysUpstreamUrl,

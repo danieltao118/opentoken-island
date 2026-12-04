@@ -20,6 +20,10 @@ const {
   selectGrokCliAuth,
   zaiQuotaUnavailable,
   geminiQuotaUnavailable,
+  geminiQuotaFromLastGood,
+  ensureGrokCliAuth,
+  isAgyAuthRequiredError,
+  grokQuotaFromLastGood,
   compliantLocalOnlyQuota,
   COMPLIANT_LOCAL_ONLY_FEEDS,
   formatLocalUsageLabel,
@@ -629,15 +633,141 @@ assert.ok(
   "index must guard remaining text against unavailable pct-4 rows",
 );
 
+// ---- 12-04：agy auth 分类 / 30m 自愈退避 / Grok OIDC 静默续期 ----
+
+// 8. isAgyAuthRequiredError：票据过期特征识别，超时/网络错误不算 auth
+assert.equal(isAgyAuthRequiredError({ stderr: "Authentication required. Run `agy auth login`." }), true);
+assert.equal(isAgyAuthRequiredError({ stdout: "visit https://accounts.google.com/o/oauth2/auth?client_id=x" }), true);
+assert.equal(isAgyAuthRequiredError({ stderr: "", stdout: "", message: "Command failed: agy.exe" }), false, "plain command failure is not auth");
+assert.equal(isAgyAuthRequiredError({ stderr: "", stdout: "", message: "Request timed out after 25000ms" }), false, "timeout is not auth");
+assert.equal(isAgyAuthRequiredError({ stderr: "", stdout: "", message: "ECONNRESET network error" }), false, "network error is not auth");
+assert.equal(isAgyAuthRequiredError(null), false);
+assert.equal(isAgyAuthRequiredError(undefined), false);
+
+// 9. geminiQuotaUnavailable("auth")：文案指登录失效而非未安装；auth 走 30min 退避
+const agyAuthFeed = geminiQuotaUnavailable("auth");
+assert.equal(agyAuthFeed.reason, "auth");
+assert.equal(quotaCacheTtl(agyAuthFeed), 30 * 60 * 1000, "agy auth feed must back off 30min");
+assert.match(agyAuthFeed.detail, /登录/);
+assert.doesNotMatch(agyAuthFeed.detail, /未找到/, "auth must never say the binary is missing");
+assert.equal(geminiQuotaUnavailable("not-connected").reason, "not-connected", "not-connected stays reserved for a missing agy binary");
+
+// 10. geminiQuotaFromLastGood：12h 新鲜窗内标 stale 直出且保留 auth 退避；超龄/缺失如实降级
+const freshAgyGood = {
+  key: "gemini",
+  label: "Antigravity (agy)",
+  status: "ok",
+  detail: "剩余 80%",
+  items: [],
+  capturedAt: new Date().toISOString(),
+  lastSuccessfulAt: new Date().toISOString(),
+};
+const agyStale = geminiQuotaFromLastGood(freshAgyGood, "auth");
+assert.equal(agyStale.status, "stale");
+assert.equal(agyStale.reason, "auth", "reason must stay auth so quotaCacheTtl keeps backing off 30min");
+assert.equal(quotaCacheTtl(agyStale), 30 * 60 * 1000);
+assert.match(agyStale.detail, /登录已过期/);
+assert.ok(agyStale.lastAttemptAt);
+const agedAgyGood = {
+  ...freshAgyGood,
+  capturedAt: new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString(),
+  lastSuccessfulAt: new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString(),
+};
+const agyFallback = geminiQuotaFromLastGood(agedAgyGood, "auth");
+assert.equal(agyFallback.reason, "auth", "over-12h lastGood must fall back to the unavailable auth feed");
+assert.doesNotMatch(agyFallback.detail, /显示最近数据/);
+assert.equal(geminiQuotaFromLastGood(null, "auth").reason, "auth", "missing lastGood must fall back cleanly");
+
+// 11. ensureGrokCliAuth：临时 GROK_HOME 下的静默续期契约（真实 ~/.grok/auth.json 不许碰）→ 移入文件末尾 async IIFE
+
+// 12. 源码契约：不许出现 12h 硬编码记忆锁（自愈靠 quotaCacheTtl auth 30min + force 清缓存）
+assert.ok(
+  !kimiSource.includes("agyAuthBlockedUntil"),
+  "no 12h agyAuthBlockedUntil memory lock may exist (self-healing is quotaCacheTtl auth backoff)",
+);
+assert.ok(kimiSource.includes("function isAgyAuthRequiredError"), "agy auth classifier must stay in source");
+assert.ok(
+  /reason: authRequired \? "auth" : "read"/.test(kimiSource),
+  "fetchGeminiQuota must log the auth/read classification",
+);
+assert.ok(
+  kimiSource.includes("GROK_OIDC_REFRESH_SKEW_MS"),
+  "grok oidc refresh skew constant must stay",
+);
+assert.ok(
+  !/logIslandEvent\([^)]*refresh_token|logIslandEvent\([^)]*access/.test(kimiSource),
+  "oidc refresh logs must never carry tokens",
+);
+// grokQuotaFromLastGood 与 geminiQuotaFromLastGood 同构：12h 窗内 stale 直出 + auth 退避
+const freshGrokGood = {
+  key: "grok",
+  label: "Grok",
+  status: "ok",
+  detail: "剩余 37%",
+  items: [],
+  capturedAt: new Date().toISOString(),
+  lastSuccessfulAt: new Date().toISOString(),
+};
+const grokStale = grokQuotaFromLastGood(freshGrokGood, "auth");
+assert.equal(grokStale.status, "stale");
+assert.equal(grokStale.reason, "auth");
+assert.equal(quotaCacheTtl(grokStale), 30 * 60 * 1000, "grok stale-auth feed must back off 30min");
+assert.match(grokStale.detail, /登录已过期/);
+assert.equal(grokQuotaFromLastGood(null, "auth").reason, "auth", "grok missing lastGood falls back cleanly");
+
 // fetchGeminiQuota 在找不到 agy 二进制时必须干净降级（不抛异常、不真跑 CLI）。
 (async () => {
   await awaitTest(withFetchDeadline);
   await awaitGeminiDegrade();
+  await awaitGrokOidcEnsure();
   console.log("quota providers ok");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
+
+// 11. ensureGrokCliAuth：临时 GROK_HOME 下的静默续期契约（真实 ~/.grok/auth.json 不许碰）
+async function awaitGrokOidcEnsure() {
+  const grokHome = fs.mkdtempSync(path.join(os.tmpdir(), "island-grok-home-"));
+  const originalGrokHome = process.env.GROK_HOME;
+  process.env.GROK_HOME = grokHome;
+  try {
+    const authPath = path.join(grokHome, "auth.json");
+    const futureAuth = {
+      "https://auth.x.ai::openid": {
+        key: "future-access",
+        refresh_token: "future-refresh",
+        oidc_client_id: "openid-client",
+        expires_at: new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString(),
+        email: "hidden@example.com",
+        user_id: "user-42",
+      },
+    };
+    fs.writeFileSync(authPath, JSON.stringify(futureAuth), "utf8");
+    const ensured = await ensureGrokCliAuth();
+    assert.ok(ensured, "a valid future expiry must resolve auth without any network call");
+    assert.equal(ensured.bearer, "future-access");
+    assert.equal(ensured.expired, false);
+    assert.equal(ensured.refresh_token, undefined, "selectGrokCliAuth must keep refresh_token off the returned object");
+    assert.equal(ensured.email, undefined, "selectGrokCliAuth must keep email off the returned object");
+
+    const expiredAuth = {
+      "https://auth.x.ai::openid": {
+        key: "old-access",
+        expires_at: "2026-08-01T00:00:00.000Z",
+        user_id: "user-42",
+      },
+    };
+    fs.writeFileSync(authPath, JSON.stringify(expiredAuth), "utf8");
+    const expiredEnsured = await ensureGrokCliAuth();
+    assert.ok(expiredEnsured, "expired auth without refresh_token must return cleanly (no throw)");
+    assert.equal(expiredEnsured.expired, true, "auth stays expired when there is nothing to renew with");
+  } finally {
+    if (originalGrokHome === undefined) delete process.env.GROK_HOME;
+    else process.env.GROK_HOME = originalGrokHome;
+    fs.rmSync(grokHome, { recursive: true, force: true });
+  }
+}
 
 async function awaitTest(deadlineFn) {
   try {

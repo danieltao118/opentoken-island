@@ -313,13 +313,26 @@ assert.equal(v064Activity.events[0].type, "inventory");
 assert.equal(v064Activity.events[0].tools[1].cloud_sync.enabled, true);
 assert.equal(v064Activity.events[1].event_id, "ev-0f61c2");
 assert.equal(v064Activity.events[1].payload.ledger.new_counter, 7);
-// 嵌套仍必须有界：超过四层或敏感值照样拒绝。
-assert.throws(() => sanitizeUploadPayload({
+// 嵌套仍必须有界：0.3.64+ client_health payload 实测出现 unknown_models.tools[0] 等更深层结构，
+// 闸门深度 4 → 5（2026-12-04，对齐 mac 7916289）——五层放行、六层照样拒绝，敏感值仍旧拦截。
+assert.doesNotThrow(() => sanitizeUploadPayload({
   schema: 2, version: "2", device: "0123456789abcdef", seq: 207,
-  sent_at: "2026-11-16T02:44:00.000Z", tz: "", nonce: "abcdef0123456789",
+  sent_at: "2026-12-04T02:44:00.000Z", tz: "", nonce: "abcdef0123456789",
+  events: [{ type: "client_health", captured_at: "2026-12-04T02:44:00Z", payload: { unknown_models: { tools: [{ tool: "codex", count: 1 }] } } }],
+  sig: "abcdef0123456789abcdef0123456789",
+}), "depth-5 client_health payload must pass the bounded gate");
+assert.throws(() => sanitizeUploadPayload({
+  schema: 2, version: "2", device: "0123456789abcdef", seq: 208,
+  sent_at: "2026-12-04T02:44:00.000Z", tz: "", nonce: "abcdef0123456789",
   events: [{ type: "inventory", os: "windows", os_version: "10", arch: "x86_64", hw_model: "", tools: [{ a: { b: { c: { d: { e: 1 } } } } }] }],
   sig: "abcdef0123456789abcdef0123456789",
-}), /upload payload rejected/i);
+}), /nests too deep/, "depth-6 nesting must still be rejected");
+assert.throws(() => sanitizeUploadPayload({
+  schema: 2, version: "2", device: "0123456789abcdef", seq: 209,
+  sent_at: "2026-12-04T02:44:00.000Z", tz: "", nonce: "abcdef0123456789",
+  events: [{ type: "plan_snapshot", note: "prompt=secret" }],
+  sig: "abcdef0123456789abcdef0123456789",
+}), /upload payload rejected/i, "sensitive values are still rejected within depth budget");
 
 // 0.3.64 v1 用量批次新增 opencode_receipt_id 回执对象——重建转发必须透传保留。
 const receiptUsage = sanitizeUploadPayload({
